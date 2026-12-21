@@ -1,0 +1,44 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Python byte-code and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Backups, database dumps & logs
+backups/
+*.sql
+*.sql.gz
+*.db
+*.db-wal
+*.db-shm
+*.log*
+
+# Media downloads (keep directory structure)
+media/*
+!media/.gitkeep
+
+# Local binaries & error markers
+*.exe
+\[ОШИБКА\]
+
+# IDE and OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

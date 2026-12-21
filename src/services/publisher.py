@@ -1,0 +1,1157 @@
+"""Publishing and automated queue distribution service.
+
+Publishes approved news reports to the public Telegram channel with:
+1. Strict Telegram caption and message length validation.
+2. Resilience against TelegramNetworkError, TelegramServerError, and FloodWait (TelegramRetryAfter).
+3. Plain-text fallback if entity/markdown parsing encounters invalid characters.
+4. Interactive poll and UGC feedback integration.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import html
+import random
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
+from aiogram.types import FSInputFile, Message
+from aiogram.utils.media_group import MediaGroupBuilder
+from loguru import logger
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from src.bot.formatting import (
+    TELEGRAM_CAPTION_MAX_LENGTH,
+    append_channel_footer,
+    safe_telegram_caption,
+    safe_telegram_text,
+    strip_all_formatting,
+    to_telegram_html,
+)
+from src.config import Settings, get_settings
+from src.database.models import MediaItem, MediaType, ModerationStatus, Post, Source
+from src.database.session import get_db_session
+
+
+MAX_TELEGRAM_UPLOAD_BYTES = 48 * 1024 * 1024
+AUTO_PUBLISH_START_HOUR = 7  # Quiet hours: 00:00-06:59 local time (Irkutsk UTC+8)
+IRKUTSK_SOURCE_IDENTIFIERS = {
+    "irkdtp",
+    "dtp38rus",
+    "admirk",
+    "ircity_ru",
+    "perviyirk",
+    "https://ircity.ru/rss/",
+    "https://www.irk.ru/news/rss.xml",
+}
+IRKUTSK_KEYWORDS = (
+    "иркутск",
+    "ирк. обл",
+    "ангарск",
+    "братск",
+    "шелехов",
+    "усолье",
+    "черемхово",
+    "тулун",
+    "тайшет",
+    "саянск",
+    "нижнеудинск",
+    "усть-илимск",
+    "усть-кут",
+    "бодайбо",
+    "слюдянка",
+    "байкальск",
+    "свирск",
+    "зима",
+    "байкал",
+    "приангарь",
+    "ольхон",
+    "листвянк",
+    "хомутово",
+    "смоленщин",
+    "маркова",
+    "мегет",
+    "тельма",
+    "култук",
+    "байкальский тракт",
+    "александровский тракт",
+    "качугский тракт",
+    "култукский тракт",
+    "голоустненский тракт",
+    "академический мост",
+    "глазковский мост",
+    "иннокентьевский мост",
+    "ново-ленино",
+    "38rus",
+    "38 регион",
+    "р-255",
+    "р-258",
+    "м-53",
+    "м-55",
+)
+
+
+class PublisherService:
+    """Service managing channel publishing, scheduling loops, and queue spacing."""
+
+    def __init__(self, bot: Bot, settings: Optional[Settings] = None) -> None:
+        self.bot: Bot = bot
+        self.settings: Settings = settings or get_settings()
+        self._scheduler_task: Optional[asyncio.Task] = None
+        self._auto_publish_task: Optional[asyncio.Task] = None
+        self._is_running: bool = False
+        self._queued_retry_after: Dict[int, float] = {}
+        self._queued_fail_counts: Dict[int, int] = {}
+        self._last_oversized_post_id: Optional[int] = None
+
+    async def start(self) -> None:
+        """Start background scheduler loop checking for due queued posts."""
+        self._is_running = True
+        self._scheduler_task = asyncio.create_task(self._scheduler_loop())
+        logger.info("Publisher background scheduler started.")
+        if getattr(self.settings, "AUTO_PUBLISH_ENABLED", False):
+            self._auto_publish_task = asyncio.create_task(self._auto_publish_loop())
+            logger.info(
+                "Auto-publish scheduler enabled "
+                f"(interval={self.settings.AUTO_PUBLISH_INTERVAL_MINUTES}m, "
+                f"max_age={self.settings.AUTO_PUBLISH_MAX_AGE_HOURS}h)."
+            )
+        else:
+            logger.info("Auto-publish scheduler disabled.")
+
+    async def stop(self) -> None:
+        """Stop background scheduler cleanly."""
+        self._is_running = False
+        for task in (self._auto_publish_task, self._scheduler_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._auto_publish_task = None
+        self._scheduler_task = None
+        logger.info("Publisher background scheduler stopped.")
+
+    async def _get_last_auto_publish_time(self) -> Optional[datetime.datetime]:
+        """Return published_at of the most recent auto-published post, if any."""
+        async with get_db_session() as session:
+            stmt = (
+                select(func.max(Post.published_at))
+                .where(Post.extra_data["auto_published"].astext == "true")
+                .where(Post.published_at.is_not(None))
+            )
+            result = await session.execute(stmt)
+            return result.scalar_one_or_none()
+
+    async def _select_random_auto_publish_post(
+        self, exclude_ids: Optional[set[int]] = None
+    ) -> Optional[int]:
+        """Pick an eligible PENDING news post with maximum priority for Irkutsk Oblast."""
+        now = datetime.datetime.now(datetime.timezone.utc)
+        max_age_hours = int(getattr(self.settings, "AUTO_PUBLISH_MAX_AGE_HOURS", 48) or 0)
+        excluded_extra_flags = {
+            "is_morning_digest",
+            "is_midday_traffic",
+            "is_evening_traffic",
+            "is_traffic_digest",
+            "is_evening_digest",
+            "is_fuel_digest",
+            "is_weekly_digest",
+        }
+        excluded_sources = {
+            "evening_digest",
+            "evening_traffic",
+            "evening_retro",
+            "morning_traffic",
+            "midday_traffic",
+            "fuel_week",
+            "weekly_digest",
+            "dtptest",
+        }
+
+        async with get_db_session() as session:
+            stmt = select(
+                Post.id, Post.extra_data, Post.source_id, Post.cleaned_text, Post.raw_text
+            ).where(
+                Post.moderation_status == ModerationStatus.PENDING,
+                Post.created_at <= now,
+            )
+            if max_age_hours > 0:
+                stmt = stmt.where(Post.created_at >= now - datetime.timedelta(hours=max_age_hours))
+            if exclude_ids:
+                stmt = stmt.where(Post.id.not_in(exclude_ids))
+            rows = (await session.execute(stmt)).all()
+            if not rows:
+                return None
+
+            source_ids = {row.source_id for row in rows if row.source_id}
+            source_identifiers: Dict[int, str] = {}
+            if source_ids:
+                src_rows = (
+                    await session.execute(
+                        select(Source.id, Source.identifier).where(Source.id.in_(source_ids))
+                    )
+                ).all()
+                source_identifiers = {
+                    sid: (identifier or "").strip().lower()
+                    for sid, identifier in src_rows
+                }
+
+            candidates: List[int] = []
+            irkutsk_candidates: List[int] = []
+            for post_id, extra, source_id, cleaned_text, raw_text in rows:
+                extra = extra or {}
+                if any(extra.get(flag) for flag in excluded_extra_flags):
+                    continue
+                ident = source_identifiers.get(source_id, "")
+                if ident in excluded_sources or "digest" in ident:
+                    continue
+                candidates.append(post_id)
+                text_lower = (cleaned_text or raw_text or "").lower()
+                is_irkutsk_source = (
+                    ident in IRKUTSK_SOURCE_IDENTIFIERS
+                    or ident.startswith("ugc_")
+                    or "irk" in ident
+                    or "ircity" in ident
+                )
+                is_irkutsk_text = any(kw in text_lower for kw in IRKUTSK_KEYWORDS)
+                if is_irkutsk_source or is_irkutsk_text:
+                    irkutsk_candidates.append(post_id)
+            if not candidates:
+                return None
+
+            media_rows = (
+                await session.execute(
+                    select(MediaItem.post_id, MediaItem.file_path).where(
+                        MediaItem.post_id.in_(candidates)
+                    )
+                )
+            ).all()
+
+        media_post_ids = set()
+        media_sizes: Dict[int, int] = {}
+        for post_id, file_path in media_rows:
+            if file_path and Path(file_path).is_file():
+                media_post_ids.add(post_id)
+                try:
+                    media_sizes[post_id] = media_sizes.get(post_id, 0) + Path(file_path).stat().st_size
+                except OSError:
+                    pass
+
+        oversized_ids = {
+            post_id for post_id, total_bytes in media_sizes.items() if total_bytes > MAX_TELEGRAM_UPLOAD_BYTES
+        }
+        if oversized_ids:
+            logger.info(f"Auto-publish: excluding oversized posts (>48 MB): {sorted(oversized_ids)}")
+        candidates = [pid for pid in candidates if pid not in oversized_ids]
+        irkutsk_candidates = [pid for pid in irkutsk_candidates if pid not in oversized_ids]
+        if not candidates:
+            return None
+
+        # Maximum priority: ALWAYS pick Irkutsk / Irkutsk Oblast news whenever any is available.
+        if irkutsk_candidates:
+            priority_pool = irkutsk_candidates
+            logger.info(
+                f"Auto-publish: Irkutsk Oblast priority pool has {len(irkutsk_candidates)} posts "
+                f"(total eligible: {len(candidates)})."
+            )
+        else:
+            priority_pool = candidates
+            logger.info(
+                f"Auto-publish: no Irkutsk Oblast posts available; falling back to general pool ({len(candidates)})."
+            )
+        with_media = [pid for pid in priority_pool if pid in media_post_ids]
+        pool = with_media if with_media else priority_pool
+        return random.choice(pool)
+
+    async def _auto_publish_once(self, max_attempts: int = 3) -> bool:
+        """Publish one post from the pending pool (max Irkutsk priority), retrying up to max_attempts if AI rejects a raw draft."""
+        tried_ids: set[int] = set()
+        for attempt in range(1, max_attempts + 1):
+            post_id = await self._select_random_auto_publish_post(exclude_ids=tried_ids)
+            if post_id is None:
+                if attempt == 1:
+                    logger.info("Auto-publish: no eligible PENDING posts in pool; skipping this cycle.")
+                else:
+                    logger.info(f"Auto-publish: no more eligible PENDING posts after {attempt - 1} attempt(s).")
+                return False
+
+            tried_ids.add(post_id)
+            claimed = False
+            try:
+                async with get_db_session() as session:
+                    post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+                    if post is None or post.moderation_status != ModerationStatus.PENDING:
+                        continue
+                    post.moderation_status = ModerationStatus.APPROVED_NOW
+                    await session.commit()
+                    claimed = True
+
+                logger.info(f"Auto-publish: attempt {attempt}/{max_attempts}, picked post #{post_id}.")
+                ok = await self.publish_post(post_id=post_id)
+
+                async with get_db_session() as session:
+                    post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+                    if post is None:
+                        return ok
+                    if ok:
+                        updated_extra = dict(post.extra_data or {})
+                        updated_extra["auto_published"] = True
+                        updated_extra["auto_published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        post.extra_data = updated_extra
+                        await session.commit()
+                        logger.info(f"Auto-publish: post #{post_id} published successfully.")
+                        return True
+                    if post.moderation_status == ModerationStatus.REJECTED:
+                        logger.info(
+                            f"Auto-publish: post #{post_id} rejected by AI filter during lazy rewrite; "
+                            f"trying next candidate ({attempt}/{max_attempts})."
+                        )
+                        continue
+                    if post.moderation_status == ModerationStatus.APPROVED_NOW:
+                        post.moderation_status = ModerationStatus.PENDING
+                        await session.commit()
+                        logger.warning(f"Auto-publish: failed to publish post #{post_id}; returned it to PENDING.")
+                return False
+            except Exception as exc:
+                logger.error(f"Auto-publish error for post #{post_id}: {exc}")
+                if claimed:
+                    try:
+                        async with get_db_session() as session:
+                            post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+                            if post and post.moderation_status == ModerationStatus.APPROVED_NOW:
+                                post.moderation_status = ModerationStatus.PENDING
+                                await session.commit()
+                    except Exception as revert_exc:
+                        logger.warning(f"Auto-publish: could not revert post #{post_id} to PENDING: {revert_exc}")
+                return False
+        logger.info(f"Auto-publish: reached max_attempts={max_attempts} without publishing.")
+        return False
+
+    async def _auto_publish_loop(self) -> None:
+        """Publish a random pending post every AUTO_PUBLISH_INTERVAL_MINUTES, surviving restarts."""
+        interval_seconds = max(1, int(self.settings.AUTO_PUBLISH_INTERVAL_MINUTES)) * 60
+        startup_grace_seconds = 20.0
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            last_published = await self._get_last_auto_publish_time()
+        except Exception as exc:
+            logger.warning(f"Auto-publish: could not read last auto-publish time: {exc}")
+            last_published = None
+        if last_published is None:
+            next_run = now + datetime.timedelta(seconds=startup_grace_seconds)
+        else:
+            if last_published.tzinfo is None:
+                last_published = last_published.replace(tzinfo=datetime.timezone.utc)
+            due = last_published + datetime.timedelta(seconds=interval_seconds)
+            next_run = due if due > now else now + datetime.timedelta(seconds=startup_grace_seconds)
+
+        while self._is_running:
+            try:
+                while self._is_running:
+                    wait_seconds = (next_run - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                    if wait_seconds <= 0:
+                        break
+                    await asyncio.sleep(min(wait_seconds, 5.0))
+                if not self._is_running:
+                    break
+                tz = self.settings.tz
+                local_now = datetime.datetime.now(tz)
+                start_hour = int(getattr(self.settings, "AUTO_PUBLISH_START_HOUR", AUTO_PUBLISH_START_HOUR))
+                if local_now.hour < start_hour:
+                    morning_local = local_now.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+                    next_run = morning_local.astimezone(datetime.timezone.utc)
+                    logger.info(
+                        f"Auto-publish: quiet hours (00:00-{start_hour:02d}:00); sleeping until {morning_local.strftime('%H:%M')}."
+                    )
+                    continue
+                await self._auto_publish_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error(f"Error in auto-publish scheduler loop: {exc}")
+            next_run = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=interval_seconds)
+        logger.info("Auto-publish scheduler stopped.")
+
+    async def _scheduler_loop(self) -> None:
+        """Periodic loop checking for due queued posts every 20 seconds."""
+        while self._is_running:
+            try:
+                await self.process_due_queued_posts()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error(f"Error in publisher scheduler loop: {exc}")
+            await asyncio.sleep(20)
+
+    async def process_due_queued_posts(self) -> None:
+        """Query and publish any queued posts whose publish_at timestamp has arrived."""
+        now = datetime.datetime.now(datetime.timezone.utc)
+        async with get_db_session() as session:
+            stmt = (
+                select(Post.id, Post.publish_at)
+                .where(Post.moderation_status == ModerationStatus.QUEUED)
+                .where(Post.publish_at <= now)
+                .order_by(Post.publish_at.asc())
+            )
+            due_rows = (await session.execute(stmt)).all()
+
+        now_mono = time.monotonic()
+        for post_id, publish_at in due_rows:
+            retry_after = self._queued_retry_after.get(post_id, 0.0)
+            if now_mono < retry_after:
+                continue
+            logger.info(f"Publishing scheduled post #{post_id} (scheduled for {publish_at})")
+            ok = await self.publish_post(post_id=post_id)
+            if ok:
+                self._queued_retry_after.pop(post_id, None)
+                self._queued_fail_counts.pop(post_id, None)
+            else:
+                fails = self._queued_fail_counts.get(post_id, 0) + 1
+                self._queued_fail_counts[post_id] = fails
+                backoff_sec = min(30.0 * (2 ** (fails - 1)), 180.0)
+                self._queued_retry_after[post_id] = time.monotonic() + backoff_sec
+                logger.warning(
+                    f"Scheduled post #{post_id} delivery failed (attempt {fails}); "
+                    f"will retry automatically in {int(backoff_sec)}s."
+                )
+
+    async def calculate_next_queue_slot(self, session: AsyncSession) -> datetime.datetime:
+        """
+        Calculate the next available queue timestamp with QUEUE_INTERVAL_MINUTES spacing.
+        """
+        now = datetime.datetime.now(datetime.timezone.utc)
+        interval = datetime.timedelta(minutes=self.settings.QUEUE_INTERVAL_MINUTES)
+
+        stmt = (
+            select(func.max(Post.publish_at))
+            .where(Post.moderation_status == ModerationStatus.QUEUED)
+            .where(Post.publish_at > now)
+        )
+        result = await session.execute(stmt)
+        latest_publish_at = result.scalar_one_or_none()
+
+        if latest_publish_at:
+            return latest_publish_at + interval
+        return now + interval
+
+    async def publish_post(
+        self,
+        post_id: int,
+        session: Optional[AsyncSession] = None,
+        publish_max: Optional[bool] = None,
+    ) -> bool:
+        """
+        Publish post to public Telegram channel (and optionally cross-post to MAX)
+        with clean media and retry handling.
+        """
+        if session is not None:
+            return await self._publish_post_internal(post_id, session, publish_max=publish_max)
+
+        prepared = await self._ensure_post_prepared_for_publish(post_id)
+        if not prepared:
+            return False
+
+        # Short session 1: load post metadata and media descriptors without holding a DB connection during network I/O
+        async with get_db_session() as read_session:
+            loaded = await self._load_post_payload(post_id, read_session)
+        if loaded is None:
+            return False
+        status, raw_caption, extra, media_specs = loaded
+        if status == ModerationStatus.PUBLISHED:
+            logger.warning(f"Post #{post_id} is already published, skipping duplicate execution.")
+            return True
+
+        target_channel = self.settings.PUBLIC_CHANNEL_ID
+        sent_message_id = await self._deliver_with_retries(
+            post_id=post_id,
+            target_channel=target_channel,
+            raw_caption=raw_caption,
+            media_specs=media_specs,
+        )
+        if sent_message_id is None:
+            await self._send_publish_failure_alert(post_id, target_channel)
+            return False
+
+        # Optional cross-post to MAX BEFORE deleting local media files
+        should_crosspost_max = (
+            publish_max
+            if publish_max is not None
+            else bool(getattr(self.settings, "MAX_AUTO_CROSSPOST", False))
+        )
+        max_mid: Optional[str] = None
+        keep_media_for_max_retry = False
+        if should_crosspost_max and not extra.get("max_published"):
+            from src.services.max_publisher import get_max_publisher_service
+
+            max_pub = get_max_publisher_service(settings=self.settings)
+            if max_pub.is_configured:
+                max_mid, max_err = await max_pub.send_post(
+                    raw_text=raw_caption,
+                    media_specs=media_specs,
+                )
+                if max_err:
+                    keep_media_for_max_retry = True
+                    logger.warning(
+                        f"MAX auto-crosspost failed for post #{post_id}: {max_err}. "
+                        "Preserving local media files for manual MAX retry."
+                    )
+
+        # Short session 2: mark PUBLISHED before side effects (poll / UGC feedback / disk cleanup)
+        async with get_db_session() as write_session:
+            post = (await write_session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+            if post:
+                post.moderation_status = ModerationStatus.PUBLISHED
+                post.published_at = datetime.datetime.now(datetime.timezone.utc)
+                post.published_message_id = sent_message_id
+                if max_mid:
+                    updated_extra = dict(post.extra_data or {})
+                    updated_extra["max_published"] = True
+                    updated_extra["max_message_id"] = max_mid
+                    updated_extra["max_published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    post.extra_data = updated_extra
+                await write_session.commit()
+
+        await self._run_post_publish_side_effects(post_id, target_channel, sent_message_id, extra)
+        logger.info(f"Post #{post_id} published successfully to {target_channel} (message #{sent_message_id})")
+
+        if not keep_media_for_max_retry:
+            from src.services.media_cleaner import delete_post_media_files
+            await delete_post_media_files(post_id=post_id)
+        return True
+
+    async def publish_post_with_max(self, post_id: int) -> Tuple[bool, bool, str]:
+        """Publish post to BOTH Telegram and MAX channel while local media is still on disk.
+
+        Returns ``(telegram_ok, max_ok, max_detail)``.
+        """
+        if not await self._ensure_post_prepared_for_publish(post_id):
+            return False, False, "Пост отклонён AI-фильтром или не найден"
+        async with get_db_session() as read_session:
+            loaded = await self._load_post_payload(post_id, read_session)
+        if loaded is None:
+            return False, False, "Пост не найден"
+        status, raw_caption, extra, media_specs = loaded
+        if status == ModerationStatus.PUBLISHED:
+            logger.warning(f"Post #{post_id} is already published in Telegram.")
+            if extra.get("max_published"):
+                return True, True, "already_published"
+            max_ok, max_detail = await self.publish_to_max_only(post_id=post_id)
+            return True, max_ok, max_detail
+
+        target_channel = self.settings.PUBLIC_CHANNEL_ID
+        sent_message_id = await self._deliver_with_retries(
+            post_id=post_id,
+            target_channel=target_channel,
+            raw_caption=raw_caption,
+            media_specs=media_specs,
+        )
+        if sent_message_id is None:
+            await self._send_publish_failure_alert(post_id, target_channel)
+            return False, False, "Ошибка публикации в Telegram"
+
+        # Deliver to MAX while local watermarked photos/videos are still on disk
+        max_ok = False
+        max_detail = ""
+        max_mid: Optional[str] = None
+        keep_media_for_max_retry = False
+        if extra.get("max_published"):
+            max_ok = True
+            max_detail = "already_sent"
+        else:
+            from src.services.max_publisher import get_max_publisher_service
+
+            max_pub = get_max_publisher_service(settings=self.settings)
+            if not max_pub.is_configured:
+                max_detail = "MAX не настроен в .env"
+            else:
+                max_mid, max_err = await max_pub.send_post(
+                    raw_text=raw_caption,
+                    media_specs=media_specs,
+                )
+                if max_mid:
+                    max_ok = True
+                    max_detail = max_mid
+                else:
+                    max_detail = max_err or "Ошибка отправки в MAX"
+                    keep_media_for_max_retry = True
+                    logger.error(
+                        f"Failed to cross-post #{post_id} to MAX: {max_detail}. "
+                        "Preserving local media files for retry."
+                    )
+
+        async with get_db_session() as write_session:
+            post = (await write_session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+            if post:
+                post.moderation_status = ModerationStatus.PUBLISHED
+                post.published_at = datetime.datetime.now(datetime.timezone.utc)
+                post.published_message_id = sent_message_id
+                if max_mid:
+                    updated_extra = dict(post.extra_data or {})
+                    updated_extra["max_published"] = True
+                    updated_extra["max_message_id"] = max_mid
+                    updated_extra["max_published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    post.extra_data = updated_extra
+                await write_session.commit()
+
+        await self._run_post_publish_side_effects(post_id, target_channel, sent_message_id, extra)
+        logger.info(
+            f"Post #{post_id} published to TG ({target_channel}, msg #{sent_message_id}); "
+            f"MAX status: ok={max_ok} ({max_detail})"
+        )
+
+        if not keep_media_for_max_retry:
+            from src.services.media_cleaner import delete_post_media_files
+            await delete_post_media_files(post_id=post_id)
+        return True, max_ok, max_detail
+
+    async def publish_to_max_only(self, post_id: int) -> Tuple[bool, str]:
+        """Publish an existing post to the MAX channel without modifying Telegram moderation status.
+
+        Returns ``(success, mid_or_error_message)``.
+        """
+        if not await self._ensure_post_prepared_for_publish(post_id):
+            return False, "Пост отклонён AI-фильтром или не найден"
+        async with get_db_session() as read_session:
+            loaded = await self._load_post_payload(post_id, read_session)
+        if loaded is None:
+            return False, "Пост не найден"
+        status, raw_caption, extra, media_specs = loaded
+
+        if extra.get("max_published"):
+            return True, "already_published"
+
+        from src.services.max_publisher import get_max_publisher_service
+
+        max_pub = get_max_publisher_service(settings=self.settings)
+        if not max_pub.is_configured:
+            return False, "MAX не настроен: заполните MAX_BOT_TOKEN и MAX_CHANNEL_ID в .env и перезапустите бота."
+
+        max_mid, max_err = await max_pub.send_post(
+            raw_text=raw_caption,
+            media_specs=media_specs,
+        )
+        if not max_mid:
+            return False, max_err or "Ошибка отправки в MAX"
+
+        async with get_db_session() as write_session:
+            post = (await write_session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+            if post:
+                updated_extra = dict(post.extra_data or {})
+                updated_extra["max_published"] = True
+                updated_extra["max_message_id"] = max_mid
+                updated_extra["max_published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                post.extra_data = updated_extra
+                await write_session.commit()
+
+        logger.info(f"Post #{post_id} published to MAX channel (mid={max_mid})")
+
+        # If this post was already published to Telegram, we can now safely clean up local media files
+        if status == ModerationStatus.PUBLISHED:
+            from src.services.media_cleaner import delete_post_media_files
+            await delete_post_media_files(post_id=post_id)
+
+        return True, max_mid
+
+    async def _ensure_post_prepared_for_publish(self, post_id: int) -> bool:
+        """Run deferred AI rewrite and watermarking for lazy-ingested posts right before publishing."""
+        async with get_db_session() as session:
+            post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+            if post is None:
+                return False
+            extra = dict(post.extra_data or {})
+            needs_ai = bool(extra.get("needs_ai_rewrite"))
+            needs_wm = bool(extra.get("needs_watermark"))
+            if not needs_ai and not needs_wm:
+                return True
+            raw_text = post.raw_text or ""
+            media_rows = (
+                await session.execute(
+                    select(MediaItem).where(MediaItem.post_id == post_id).order_by(MediaItem.order_index.asc())
+                )
+            ).scalars().all()
+            media_info = [(mr.id, mr.file_path, mr.media_type) for mr in media_rows if mr.file_path]
+
+        ai_data: Dict[str, Any] = {}
+        new_title: Optional[str] = None
+        new_cleaned: Optional[str] = None
+        if needs_ai and raw_text and raw_text != "[Без текста / только медиа]":
+            from src.services.ai_rewriter import get_ai_rewriter
+            logger.info(f"Lazy AI rewrite: processing post #{post_id} before publish...")
+            ai_data = await get_ai_rewriter().rewrite_post(raw_text)
+            if ai_data.get("is_rejected"):
+                reason = ai_data.get("rejection_reason") or "Отклонено AI-фильтром при публикации"
+                logger.info(f"Lazy AI rewrite rejected post #{post_id}: {reason}")
+                async with get_db_session() as session:
+                    post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+                    if post:
+                        post.moderation_status = ModerationStatus.REJECTED
+                        ed = dict(post.extra_data or {})
+                        ed["rejection_reason"] = reason
+                        ed["ai_metadata"] = ai_data
+                        ed["needs_ai_rewrite"] = False
+                        post.extra_data = ed
+                        await session.commit()
+                from src.services.media_cleaner import delete_post_media_files
+                await delete_post_media_files(post_id=post_id)
+                return False
+            new_title = ai_data.get("title")
+            new_cleaned = ai_data.get("cleaned_text")
+
+        updated_sizes: Dict[int, int] = {}
+        if needs_wm and media_info:
+            from src.services.watermark import get_watermark_service
+            wm_svc = get_watermark_service()
+            for mid, fpath, mtype in media_info:
+                if not Path(fpath).is_file():
+                    continue
+                try:
+                    if mtype == MediaType.PHOTO:
+                        await wm_svc.apply_watermark_to_image(fpath)
+                    elif mtype == MediaType.VIDEO:
+                        await wm_svc.apply_watermark_to_video(fpath)
+                    updated_sizes[mid] = Path(fpath).stat().st_size
+                except Exception as wm_err:
+                    logger.warning(f"Lazy watermark failed for post #{post_id} ({fpath}): {wm_err}")
+
+        async with get_db_session() as session:
+            post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+            if post:
+                if new_title:
+                    post.title = new_title
+                if new_cleaned:
+                    post.cleaned_text = new_cleaned
+                ed = dict(post.extra_data or {})
+                if needs_ai:
+                    ed["ai_metadata"] = ai_data
+                    ed["news_category"] = ai_data.get("news_category") if isinstance(ai_data, dict) else None
+                    ed["needs_ai_rewrite"] = False
+                if needs_wm:
+                    ed["needs_watermark"] = False
+                post.extra_data = ed
+                if updated_sizes:
+                    mrows = (await session.execute(select(MediaItem).where(MediaItem.post_id == post_id))).scalars().all()
+                    for mr in mrows:
+                        if mr.id in updated_sizes:
+                            mr.file_size = updated_sizes[mr.id]
+                await session.commit()
+        return True
+
+    async def _load_post_payload(
+        self, post_id: int, session: AsyncSession
+    ) -> Optional[Tuple[ModerationStatus, str, Dict[str, Any], List[Tuple[str, MediaType]]]]:
+        """Load post status, caption text, extra metadata, and media file paths."""
+        post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+        if not post:
+            logger.error(f"Cannot publish post #{post_id}: Post not found")
+            return None
+
+        media_stmt = (
+            select(MediaItem)
+            .where(MediaItem.post_id == post_id)
+            .order_by(MediaItem.order_index.asc())
+        )
+        media_items = (await session.execute(media_stmt)).scalars().all()
+        media_specs = [(item.file_path, item.media_type) for item in media_items if item.file_path]
+        raw_caption = post.cleaned_text or post.raw_text
+        extra = dict(post.extra_data or {})
+        return post.moderation_status, raw_caption, extra, media_specs
+
+    async def _deliver_with_retries(
+        self,
+        post_id: int,
+        target_channel: str,
+        raw_caption: str,
+        media_specs: List[Tuple[str, MediaType]],
+    ) -> Optional[int]:
+        """Deliver post to Telegram with HTML fallback, FloodWait, and transient network retries."""
+        self._last_oversized_post_id = None
+        total_media_bytes = 0
+        for file_path, _ in media_specs:
+            if file_path and Path(file_path).is_file():
+                try:
+                    total_media_bytes += Path(file_path).stat().st_size
+                except OSError:
+                    pass
+        if total_media_bytes > MAX_TELEGRAM_UPLOAD_BYTES:
+            logger.warning(
+                f"Skipping post #{post_id}: media size {total_media_bytes / (1024 * 1024):.1f} MB exceeds Telegram limit."
+            )
+            self._last_oversized_post_id = post_id
+            return None
+
+        channel_link = getattr(self.settings, "CHANNEL_LINK", None)
+        footer_template = getattr(self.settings, "CHANNEL_POST_FOOTER", None)
+        caption = append_channel_footer(raw_caption, channel_link=channel_link, footer_template=footer_template)
+        formatted_caption = to_telegram_html(caption)
+        clean_plain_caption = strip_all_formatting(caption)
+
+        max_attempts = 4
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await self._send_media_specs_to_telegram(
+                    target_channel=target_channel,
+                    caption=formatted_caption,
+                    media_specs=media_specs,
+                    parse_mode="HTML",
+                )
+            except TelegramRetryAfter as tra:
+                logger.warning(
+                    f"Telegram FloodWait on publish attempt {attempt}: sleep {tra.retry_after}s"
+                )
+                await asyncio.sleep(tra.retry_after + 1)
+            except TelegramBadRequest as tbr:
+                logger.warning(f"TelegramBadRequest when publishing with HTML: {tbr}. Retrying without formatting...")
+                try:
+                    return await self._send_media_specs_to_telegram(
+                        target_channel=target_channel,
+                        caption=clean_plain_caption,
+                        media_specs=media_specs,
+                        parse_mode=None,
+                    )
+                except Exception as plain_err:
+                    logger.error(f"Failed plain fallback publish attempt {attempt}: {plain_err}")
+                    if "too large" in str(plain_err).lower() or "too large" in str(tbr).lower():
+                        logger.warning(f"Media too large for public channel in post #{post_id}. Publishing text-only fallback...")
+                        try:
+                            fallback_msg = await self.bot.send_message(
+                                chat_id=target_channel,
+                                text=safe_telegram_text(formatted_caption, max_length=4000),
+                                parse_mode="HTML",
+                                disable_web_page_preview=False,
+                            )
+                            return fallback_msg.message_id
+                        except Exception as txt_err:
+                            logger.error(f"Text-only fallback publication failed: {txt_err}")
+                    if attempt == max_attempts:
+                        return None
+            except (TelegramNetworkError, TelegramServerError) as net_err:
+                err_lower = str(net_err).lower()
+                if "too large" in err_lower or "request entity too large" in err_lower:
+                    logger.warning(
+                        f"Skipping post #{post_id}: Telegram rejected media as too large ({net_err})."
+                    )
+                    self._last_oversized_post_id = post_id
+                    return None
+                logger.warning(f"Telegram network/server error on attempt {attempt}/{max_attempts}: {net_err}")
+                if attempt < max_attempts:
+                    await asyncio.sleep(2 ** attempt)
+                else:
+                    logger.error(f"Failed to publish post #{post_id} after {attempt} attempts due to network: {net_err}")
+                    return None
+            except Exception as exc:
+                logger.error(f"Unexpected error publishing post #{post_id}: {exc}")
+                return None
+
+        return None
+
+    async def _run_post_publish_side_effects(
+        self,
+        post_id: int,
+        target_channel: str,
+        sent_message_id: int,
+        extra: Dict[str, Any],
+    ) -> None:
+        """Send optional poll and UGC subscriber feedback notification after publication."""
+        if extra.get("include_poll"):
+            poll_info = extra.get("poll_data") or {}
+            question = poll_info.get("question", "📊 Кто, по вашему мнению, виноват в ДТП?")
+            options = poll_info.get(
+                "options",
+                [
+                    "Водитель первого авто",
+                    "Водитель второго авто",
+                    "Дорожные службы / гололёд",
+                    "Обоюдная вина / Спорно",
+                ],
+            )
+            try:
+                await self.bot.send_poll(
+                    chat_id=target_channel,
+                    question=question[:300],
+                    options=[str(opt)[:100] for opt in options[:10]],
+                    is_anonymous=True,
+                )
+                logger.info(f"Attached interactive poll to post #{post_id} in {target_channel}")
+            except Exception as poll_err:
+                logger.warning(f"Failed to send poll for post #{post_id}: {poll_err}")
+
+        if extra.get("is_ugc"):
+            ugc_author = extra.get("ugc_author") or {}
+            author_id = ugc_author.get("id")
+            if author_id:
+                channel_title = self.settings.CHANNEL_NAME or "На колёсах | Иркутская область"
+                post_link = None
+                try:
+                    chat_info = await self.bot.get_chat(target_channel)
+                    if chat_info.title:
+                        channel_title = chat_info.title
+                    if chat_info.username:
+                        post_link = f"https://t.me/{chat_info.username}/{sent_message_id}"
+                except Exception as ch_err:
+                    logger.debug(f"Could not resolve Telegram chat info for {target_channel}: {ch_err}")
+
+                if not post_link:
+                    ch_str = str(target_channel)
+                    if ch_str.startswith("@"):
+                        post_link = f"https://t.me/{ch_str.lstrip('@')}/{sent_message_id}"
+                    elif ch_str.startswith("-100"):
+                        post_link = f"https://t.me/c/{ch_str[4:]}/{sent_message_id}"
+
+                link_str = f'\n\n🔗 <a href="{post_link}">Посмотреть публикацию</a>' if post_link else ""
+                ch_display = channel_title if channel_title.startswith("«") else f"«{channel_title}»"
+                safe_ch_display = html.escape(ch_display)
+
+                feedback_msg = (
+                    f"🎉 <b>Ваша новость опубликована в канале {safe_ch_display}!</b>\n\n"
+                    f"Редакция благодарит вас за бдительность и помощь водителям Иркутска! 🤝{link_str}"
+                )
+                try:
+                    await self.bot.send_message(
+                        chat_id=author_id,
+                        text=feedback_msg,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True,
+                    )
+                    logger.info(f"Notified UGC author #{author_id} of published post #{post_id}")
+                except Exception as fb_err:
+                    logger.warning(f"Failed to send UGC publication feedback to #{author_id}: {fb_err}")
+
+    async def _send_publish_failure_alert(self, post_id: int, target_channel: str) -> None:
+        if self._last_oversized_post_id == post_id:
+            self._last_oversized_post_id = None
+            logger.info(f"Suppressed channel-permission alert for oversized post #{post_id}.")
+            return
+        from src.utils.alerts import send_system_alert
+
+        await send_system_alert(
+            bot=self.bot,
+            category="Ошибка публикации в канал",
+            details=f"Не удалось отправить пост #{post_id} в канал {target_channel}. Проверьте права бота и доступность канала.",
+        )
+
+    async def _publish_post_internal(
+        self,
+        post_id: int,
+        session: AsyncSession,
+        publish_max: Optional[bool] = None,
+    ) -> bool:
+        loaded = await self._load_post_payload(post_id, session)
+        if loaded is None:
+            return False
+        status, raw_caption, extra, media_specs = loaded
+        if status == ModerationStatus.PUBLISHED:
+            logger.warning(f"Post #{post_id} is already published, skipping duplicate execution.")
+            return True
+
+        target_channel = self.settings.PUBLIC_CHANNEL_ID
+        sent_message_id = await self._deliver_with_retries(
+            post_id=post_id,
+            target_channel=target_channel,
+            raw_caption=raw_caption,
+            media_specs=media_specs,
+        )
+
+        if sent_message_id:
+            should_crosspost_max = (
+                publish_max
+                if publish_max is not None
+                else bool(getattr(self.settings, "MAX_AUTO_CROSSPOST", False))
+            )
+            max_mid: Optional[str] = None
+            keep_media_for_max_retry = False
+            if should_crosspost_max and not extra.get("max_published"):
+                from src.services.max_publisher import get_max_publisher_service
+
+                max_pub = get_max_publisher_service(settings=self.settings)
+                if max_pub.is_configured:
+                    max_mid, max_err = await max_pub.send_post(
+                        raw_text=raw_caption,
+                        media_specs=media_specs,
+                    )
+                    if max_err:
+                        keep_media_for_max_retry = True
+                        logger.warning(f"MAX auto-crosspost failed for post #{post_id}: {max_err}")
+
+            post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+            if post:
+                post.moderation_status = ModerationStatus.PUBLISHED
+                post.published_at = datetime.datetime.now(datetime.timezone.utc)
+                post.published_message_id = sent_message_id
+                if max_mid:
+                    updated_extra = dict(post.extra_data or {})
+                    updated_extra["max_published"] = True
+                    updated_extra["max_message_id"] = max_mid
+                    updated_extra["max_published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    post.extra_data = updated_extra
+            await session.commit()
+
+            await self._run_post_publish_side_effects(post_id, target_channel, sent_message_id, extra)
+            logger.info(f"Post #{post_id} published successfully to {target_channel} (message #{sent_message_id})")
+
+            if not keep_media_for_max_retry:
+                from src.services.media_cleaner import delete_post_media_files
+                await delete_post_media_files(post_id=post_id)
+            return True
+
+        await self._send_publish_failure_alert(post_id, target_channel)
+        return False
+
+    async def publish_update_reply(self, post_id: int, update_text: str) -> Optional[int]:
+        """Publish a direct reply update message in Telegram (and mirror to MAX if post was published there)."""
+        async with get_db_session() as session:
+            stmt = select(Post).where(Post.id == post_id)
+            post = (await session.execute(stmt)).scalar_one_or_none()
+            if not post or not post.published_message_id:
+                logger.error(f"Cannot publish update reply: Post #{post_id} not published yet.")
+                return None
+
+            published_msg_id = post.published_message_id
+            post_extra = dict(post.extra_data or {})
+
+        target_channel = self.settings.PUBLIC_CHANNEL_ID
+        reply_text = (
+            f"⚡️ <b>ОБНОВЛЕНИЕ К ПОСТУ ВЫШЕ</b>\n\n"
+            f"{to_telegram_html(update_text)}\n\n"
+            f"#ДТП_Иркутск #Уточнение"
+        )
+        safe_text = safe_telegram_text(reply_text, max_length=4000)
+
+        sent_reply_id: Optional[int] = None
+        try:
+            msg = await self.bot.send_message(
+                chat_id=target_channel,
+                text=safe_text,
+                reply_to_message_id=published_msg_id,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            logger.info(f"Published update reply #{msg.message_id} to post #{post_id} in {target_channel}")
+            sent_reply_id = msg.message_id
+        except TelegramBadRequest:
+            try:
+                plain_safe = safe_telegram_text(strip_all_formatting(reply_text), max_length=4000)
+                msg = await self.bot.send_message(
+                    chat_id=target_channel,
+                    text=plain_safe,
+                    reply_to_message_id=published_msg_id,
+                    parse_mode=None,
+                    disable_web_page_preview=True,
+                )
+                sent_reply_id = msg.message_id
+            except Exception as plain_err:
+                logger.error(f"Failed plain update reply: {plain_err}")
+                return None
+        except Exception as exc:
+            logger.error(f"Error publishing update reply to post #{post_id}: {exc}")
+            return None
+
+        # Mirror update reply to MAX if the original post was published to MAX
+        if sent_reply_id and post_extra.get("max_published"):
+            from src.services.max_publisher import get_max_publisher_service
+
+            max_pub = get_max_publisher_service(settings=self.settings)
+            if max_pub.is_configured:
+                _, max_err = await max_pub.send_update_reply(
+                    update_text=update_text,
+                    reply_to_mid=post_extra.get("max_message_id"),
+                )
+                if max_err:
+                    logger.warning(f"Failed to mirror update reply for post #{post_id} to MAX: {max_err}")
+
+        return sent_reply_id
+
+    async def _send_to_telegram(
+        self,
+        target_channel: str,
+        caption: str,
+        media_items: List[MediaItem],
+        parse_mode: Optional[str] = "HTML",
+    ) -> int:
+        """Send single message, photo, video, or album from MediaItem ORM rows."""
+        specs = [(item.file_path, item.media_type) for item in media_items if item.file_path]
+        return await self._send_media_specs_to_telegram(
+            target_channel=target_channel,
+            caption=caption,
+            media_specs=specs,
+            parse_mode=parse_mode,
+        )
+
+    async def _send_media_specs_to_telegram(
+        self,
+        target_channel: str,
+        caption: str,
+        media_specs: List[Tuple[str, MediaType]],
+        parse_mode: Optional[str] = "HTML",
+    ) -> int:
+        """
+        Send single message, photo, video, or album with strict caption length bounds.
+        """
+        valid_media = [(fp, mt) for fp, mt in media_specs if Path(fp).is_file()]
+
+        if not valid_media:
+            msg: Message = await self.bot.send_message(
+                chat_id=target_channel,
+                text=safe_telegram_text(caption, max_length=4000),
+                parse_mode=parse_mode,
+                disable_web_page_preview=True,
+            )
+            return msg.message_id
+
+        # Strict Telegram caption length guard: max 1024 characters
+        safe_caption = safe_telegram_caption(caption, max_length=TELEGRAM_CAPTION_MAX_LENGTH)
+
+        if len(valid_media) == 1:
+            fpath, mtype = valid_media[0]
+            file_input = FSInputFile(fpath)
+
+            if mtype == MediaType.VIDEO:
+                msg = await self.bot.send_video(
+                    chat_id=target_channel,
+                    video=file_input,
+                    caption=safe_caption,
+                    parse_mode=parse_mode,
+                )
+            else:
+                msg = await self.bot.send_photo(
+                    chat_id=target_channel,
+                    photo=file_input,
+                    caption=safe_caption,
+                    parse_mode=parse_mode,
+                )
+            return msg.message_id
+
+        # Media Group (Album) - up to 10 items
+        media_group = MediaGroupBuilder(caption=safe_caption)
+        for idx, (fpath, mtype) in enumerate(valid_media[:10]):
+            file_input = FSInputFile(fpath)
+            if mtype == MediaType.VIDEO:
+                media_group.add_video(media=file_input, parse_mode=parse_mode if idx == 0 else None)
+            else:
+                media_group.add_photo(media=file_input, parse_mode=parse_mode if idx == 0 else None)
+
+        sent_messages: List[Message] = await self.bot.send_media_group(
+            chat_id=target_channel,
+            media=media_group.build(),
+        )
+        return sent_messages[0].message_id
+
+
+_shared_publisher: Optional[PublisherService] = None
+
+
+def get_publisher_service(bot: Bot) -> PublisherService:
+    """Return shared PublisherService instance."""
+    global _shared_publisher
+    if _shared_publisher is None or _shared_publisher.bot != bot:
+        _shared_publisher = PublisherService(bot=bot)
+    return _shared_publisher
