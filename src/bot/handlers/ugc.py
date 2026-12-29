@@ -8,6 +8,7 @@ Includes automatic album grouping, spam filtering, deduplication, and editorial 
 from __future__ import annotations
 
 import asyncio
+import datetime
 import html
 from pathlib import Path
 import re
@@ -387,7 +388,20 @@ async def _process_user_submission(
     suggested_poll: Optional[Dict[str, Any]] = None
 
     if raw_text:
-        ai_data = await ai_rewriter.rewrite_post(raw_text)
+        photo_cnt = sum(1 for item in downloaded_media if item.get("media_type") == MediaType.PHOTO)
+        video_cnt = sum(1 for item in downloaded_media if item.get("media_type") == MediaType.VIDEO)
+        media_parts = []
+        if photo_cnt:
+            media_parts.append(f"фото ({photo_cnt} шт.)")
+        if video_cnt:
+            media_parts.append(f"видео ({video_cnt} шт.)")
+        media_summary = ", ".join(media_parts) if media_parts else "без медиа"
+        ai_data = await ai_rewriter.rewrite_post(
+            raw_text,
+            media_summary=media_summary,
+            source_name="Очевидец (Народный контроль)",
+            original_created_at=datetime.datetime.now(datetime.timezone.utc),
+        )
         if ai_data.get("is_rejected"):
             _cleanup_ugc_files()
             await primary_msg.reply(

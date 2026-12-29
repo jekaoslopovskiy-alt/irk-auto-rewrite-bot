@@ -161,7 +161,7 @@ class Post(Base):
             )
             # Retain critical metadata only
             retained = {}
-            for k in ("is_ugc", "ugc_author", "include_poll", "rejection_reason", "deduplication_reason", "media_signatures"):
+            for k in ("is_ugc", "ugc_author", "include_poll", "rejection_reason", "deduplication_reason", "media_signatures", "cluster_sources", "cluster_count", "is_hot_topic", "auto_poll_sent", "tg_metrics"):
                 if k in value:
                     retained[k] = value[k]
             retained["_truncated"] = True

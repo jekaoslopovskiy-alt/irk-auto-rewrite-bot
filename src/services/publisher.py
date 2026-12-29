@@ -13,6 +13,7 @@ import asyncio
 import datetime
 import html
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,6 +29,7 @@ from aiogram.utils.media_group import MediaGroupBuilder
 from loguru import logger
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from src.bot.formatting import (
     TELEGRAM_CAPTION_MAX_LENGTH,
     append_channel_footer,
@@ -42,7 +44,12 @@ from src.database.session import get_db_session
 
 
 MAX_TELEGRAM_UPLOAD_BYTES = 48 * 1024 * 1024
-AUTO_PUBLISH_START_HOUR = 7  # Quiet hours: 00:00-06:59 local time (Irkutsk UTC+8)
+AUTO_PUBLISH_START_HOUR = 7
+FEDERAL_TRIGGER_RE = re.compile(
+    r"утильсбор|осаго|правый\s+руль|праворуль|штраф|камер[аы]\s+пдд|техосмотр|акциз|бензин",
+    re.IGNORECASE,
+)
+  # Quiet hours: 00:00-06:59 local time (Irkutsk UTC+8)
 IRKUTSK_SOURCE_IDENTIFIERS = {
     "irkdtp",
     "dtp38rus",
@@ -166,6 +173,7 @@ class PublisherService:
             "is_evening_digest",
             "is_fuel_digest",
             "is_weekly_digest",
+            "is_weekly_hotspots",
         }
         excluded_sources = {
             "evening_digest",
@@ -175,12 +183,13 @@ class PublisherService:
             "midday_traffic",
             "fuel_week",
             "weekly_digest",
+            "weekly_hotspots",
             "dtptest",
         }
 
         async with get_db_session() as session:
             stmt = select(
-                Post.id, Post.extra_data, Post.source_id, Post.cleaned_text, Post.raw_text
+                Post.id, Post.extra_data, Post.source_id, Post.cleaned_text, Post.raw_text, Post.created_at
             ).where(
                 Post.moderation_status == ModerationStatus.PENDING,
                 Post.created_at <= now,
@@ -206,9 +215,22 @@ class PublisherService:
                     for sid, identifier in src_rows
                 }
 
+            last_fed_dt = (
+                await session.execute(
+                    select(func.max(Post.published_at))
+                    .where(Post.extra_data["news_category"].astext == "federal_irkutsk")
+                    .where(Post.published_at.is_not(None))
+                )
+            ).scalar_one_or_none()
+            if last_fed_dt and last_fed_dt.tzinfo is None:
+                last_fed_dt = last_fed_dt.replace(tzinfo=datetime.timezone.utc)
+            allow_federal_trigger = (last_fed_dt is None) or ((now - last_fed_dt).total_seconds() >= 6 * 3600)
+
             candidates: List[int] = []
             irkutsk_candidates: List[int] = []
-            for post_id, extra, source_id, cleaned_text, raw_text in rows:
+            hot_candidates: List[Tuple[int, int, float, int]] = []  # (is_irk, cluster_count, ts, post_id)
+            federal_trigger_candidates: List[int] = []
+            for post_id, extra, source_id, cleaned_text, raw_text, created_at in rows:
                 extra = extra or {}
                 if any(extra.get(flag) for flag in excluded_extra_flags):
                     continue
@@ -224,8 +246,18 @@ class PublisherService:
                     or "ircity" in ident
                 )
                 is_irkutsk_text = any(kw in text_lower for kw in IRKUTSK_KEYWORDS)
-                if is_irkutsk_source or is_irkutsk_text:
+                is_irk = is_irkutsk_source or is_irkutsk_text
+                if is_irk:
                     irkutsk_candidates.append(post_id)
+                if extra.get("is_hot_topic"):
+                    cc = int(extra.get("cluster_count") or 2)
+                    ts = created_at.timestamp() if created_at else 0.0
+                    hot_candidates.append((1 if is_irk else 0, cc, ts, post_id))
+                if allow_federal_trigger and (
+                    extra.get("news_category") == "federal_irkutsk"
+                    or bool(FEDERAL_TRIGGER_RE.search(text_lower))
+                ):
+                    federal_trigger_candidates.append(post_id)
             if not candidates:
                 return None
 
@@ -257,17 +289,30 @@ class PublisherService:
         if not candidates:
             return None
 
-        # Maximum priority: ALWAYS pick Irkutsk / Irkutsk Oblast news whenever any is available.
-        if irkutsk_candidates:
-            priority_pool = irkutsk_candidates
+        # Tier 1: Hot topics confirmed by >= 2 distinct sources
+        valid_hot = [item for item in hot_candidates if item[3] not in oversized_ids]
+        if valid_hot:
+            valid_hot.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+            chosen_hot = valid_hot[0][3]
             logger.info(
-                f"Auto-publish: Irkutsk Oblast priority pool has {len(irkutsk_candidates)} posts "
-                f"(total eligible: {len(candidates)})."
+                f"Auto-publish: TIER 1 hot-topic priority selected post #{chosen_hot} "
+                f"(cluster_count={valid_hot[0][1]}, irkutsk={bool(valid_hot[0][0])})."
+            )
+            return chosen_hot
+
+        # Tier 2: Irkutsk Oblast + capped federal_irkutsk triggers (<= 1 per 6h)
+        fed_clean = [pid for pid in federal_trigger_candidates if pid not in oversized_ids]
+        tier2 = list(dict.fromkeys(irkutsk_candidates + fed_clean))
+        if tier2:
+            priority_pool = tier2
+            logger.info(
+                f"Auto-publish: TIER 2 priority pool has {len(tier2)} posts "
+                f"(irkutsk={len(irkutsk_candidates)}, fed_triggers={len(fed_clean)}, total={len(candidates)})."
             )
         else:
             priority_pool = candidates
             logger.info(
-                f"Auto-publish: no Irkutsk Oblast posts available; falling back to general pool ({len(candidates)})."
+                f"Auto-publish: no Tier 2 posts available; falling back to general pool ({len(candidates)})."
             )
         with_media = [pid for pid in priority_pool if pid in media_post_ids]
         pool = with_media if with_media else priority_pool
@@ -662,10 +707,31 @@ class PublisherService:
 
         return True, max_mid
 
+    async def _can_send_auto_poll(self) -> bool:
+        """Return True if at least AUTO_POLL_COOLDOWN_HOURS elapsed since last auto-poll."""
+        cooldown_h = int(getattr(self.settings, "AUTO_POLL_COOLDOWN_HOURS", 24) or 0)
+        if cooldown_h <= 0:
+            return True
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        cutoff = now_utc - datetime.timedelta(hours=cooldown_h)
+        async with get_db_session() as session:
+            stmt = (
+                select(Post.id)
+                .where(Post.extra_data["auto_poll_sent"].astext == "true")
+                .where(Post.published_at >= cutoff)
+                .limit(1)
+            )
+            recent = (await session.execute(stmt)).scalar_one_or_none()
+            return recent is None
+
     async def _ensure_post_prepared_for_publish(self, post_id: int) -> bool:
         """Run deferred AI rewrite and watermarking for lazy-ingested posts right before publishing."""
         async with get_db_session() as session:
-            post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+            post = (
+                await session.execute(
+                    select(Post).options(selectinload(Post.source)).where(Post.id == post_id)
+                )
+            ).scalar_one_or_none()
             if post is None:
                 return False
             extra = dict(post.extra_data or {})
@@ -674,6 +740,8 @@ class PublisherService:
             if not needs_ai and not needs_wm:
                 return True
             raw_text = post.raw_text or ""
+            source_name = post.source.name if post.source else None
+            original_created_at = post.created_at
             media_rows = (
                 await session.execute(
                     select(MediaItem).where(MediaItem.post_id == post_id).order_by(MediaItem.order_index.asc())
@@ -686,8 +754,23 @@ class PublisherService:
         new_cleaned: Optional[str] = None
         if needs_ai and raw_text and raw_text != "[Без текста / только медиа]":
             from src.services.ai_rewriter import get_ai_rewriter
-            logger.info(f"Lazy AI rewrite: processing post #{post_id} before publish...")
-            ai_data = await get_ai_rewriter().rewrite_post(raw_text)
+            photo_cnt = sum(1 for _, _, mt in media_info if mt == MediaType.PHOTO)
+            video_cnt = sum(1 for _, _, mt in media_info if mt == MediaType.VIDEO)
+            media_parts = []
+            if photo_cnt:
+                media_parts.append(f"фото ({photo_cnt} шт.)")
+            if video_cnt:
+                media_parts.append(f"видео ({video_cnt} шт.)")
+            media_summary = ", ".join(media_parts) if media_parts else "без медиа"
+            logger.info(f"Lazy AI rewrite: processing post #{post_id} before publish (media={media_summary})...")
+            ai_data = await get_ai_rewriter().rewrite_post(
+                raw_text,
+                media_summary=media_summary,
+                source_name=source_name,
+                original_created_at=original_created_at,
+                hot_cluster_count=int(extra.get("cluster_count") or 0),
+                extra_source_snippets=extra.get("cluster_snippets"),
+            )
             if ai_data.get("is_rejected"):
                 reason = ai_data.get("rejection_reason") or "Отклонено AI-фильтром при публикации"
                 logger.info(f"Lazy AI rewrite rejected post #{post_id}: {reason}")
@@ -711,17 +794,87 @@ class PublisherService:
         if needs_wm and media_info:
             from src.services.watermark import get_watermark_service
             wm_svc = get_watermark_service()
+            photo_sem = asyncio.Semaphore(3)
+
+            async def _wm_lazy_photo(mid_val: int, path_str: str) -> None:
+                async with photo_sem:
+                    try:
+                        await wm_svc.apply_watermark_to_image(path_str)
+                        updated_sizes[mid_val] = Path(path_str).stat().st_size
+                    except Exception as wm_err:
+                        logger.warning(f"Lazy watermark failed for post #{post_id} ({path_str}): {wm_err}")
+
+            lazy_photos = [
+                (mid, fpath)
+                for mid, fpath, mtype in media_info
+                if mtype == MediaType.PHOTO and Path(fpath).is_file()
+            ]
+            if lazy_photos:
+                await asyncio.gather(*(_wm_lazy_photo(mid, fpath) for mid, fpath in lazy_photos))
+
             for mid, fpath, mtype in media_info:
-                if not Path(fpath).is_file():
+                if mtype != MediaType.VIDEO or not Path(fpath).is_file():
                     continue
                 try:
-                    if mtype == MediaType.PHOTO:
-                        await wm_svc.apply_watermark_to_image(fpath)
-                    elif mtype == MediaType.VIDEO:
-                        await wm_svc.apply_watermark_to_video(fpath)
+                    await wm_svc.apply_watermark_to_video(fpath)
                     updated_sizes[mid] = Path(fpath).stat().st_size
                 except Exception as wm_err:
                     logger.warning(f"Lazy watermark failed for post #{post_id} ({fpath}): {wm_err}")
+
+        auto_poll_payload: Optional[Dict[str, Any]] = None
+        if (
+            needs_ai
+            and isinstance(ai_data, dict)
+            and getattr(self.settings, "AUTO_POLL_ENABLED", True)
+            and ai_data.get("poll_worthy")
+            and ai_data.get("poll_question")
+            and ai_data.get("poll_options")
+            and not extra.get("include_poll")
+        ):
+            try:
+                if await self._can_send_auto_poll():
+                    auto_poll_payload = {
+                        "question": ai_data["poll_question"],
+                        "options": ai_data["poll_options"],
+                    }
+                    logger.info(f"Auto-poll scheduled for post #{post_id}: {auto_poll_payload['question']}")
+            except Exception as ap_err:
+                logger.warning(f"Auto-poll cooldown check failed for post #{post_id}: {ap_err}")
+
+        cheatsheet_media: Optional[Tuple[str, int]] = None
+        if (
+            needs_ai
+            and not media_info
+            and new_cleaned
+            and isinstance(ai_data, dict)
+            and getattr(self.settings, "CHEATSHEET_CARDS_ENABLED", True)
+            and ai_data.get("news_category") in ("federal_irkutsk", "road_changes", "municipal_roadwork")
+        ):
+            try:
+                from src.services.infographic_card import (
+                    extract_cheatsheet_bullets,
+                    render_cheatsheet_card,
+                )
+                bullets = extract_cheatsheet_bullets(new_cleaned, max_bullets=4)
+                if len(bullets) >= 2:
+                    badge = (
+                        "ВАЖНО ДЛЯ ВОДИТЕЛЕЙ"
+                        if ai_data.get("news_category") == "federal_irkutsk"
+                        else "ШПАРГАЛКА ПО ДОРОГАМ"
+                    )
+                    card_path = Path(self.settings.MEDIA_DIR) / f"cheatsheet_{post_id}.jpg"
+                    rendered = await asyncio.to_thread(
+                        render_cheatsheet_card,
+                        badge,
+                        new_title or "Важная новость",
+                        bullets,
+                        card_path,
+                    )
+                    if rendered and rendered.is_file():
+                        cheatsheet_media = (str(rendered), rendered.stat().st_size)
+                        logger.info(f"Rendered cheatsheet card for post #{post_id}: {rendered.name}")
+            except Exception as cs_err:
+                logger.warning(f"Failed to render cheatsheet card for post #{post_id}: {cs_err}")
 
         async with get_db_session() as session:
             post = (await session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
@@ -737,6 +890,21 @@ class PublisherService:
                     ed["needs_ai_rewrite"] = False
                 if needs_wm:
                     ed["needs_watermark"] = False
+                if auto_poll_payload:
+                    ed["include_poll"] = True
+                    ed["auto_poll"] = True
+                    ed["poll_data"] = auto_poll_payload
+                if cheatsheet_media is not None:
+                    ed["has_cheatsheet_card"] = True
+                    session.add(
+                        MediaItem(
+                            post_id=post_id,
+                            media_type=MediaType.PHOTO,
+                            file_path=cheatsheet_media[0],
+                            file_size=cheatsheet_media[1],
+                            order_index=0,
+                        )
+                    )
                 post.extra_data = ed
                 if updated_sizes:
                     mrows = (await session.execute(select(MediaItem).where(MediaItem.post_id == post_id))).scalars().all()
@@ -882,6 +1050,18 @@ class PublisherService:
                     is_anonymous=True,
                 )
                 logger.info(f"Attached interactive poll to post #{post_id} in {target_channel}")
+                if extra.get("auto_poll"):
+                    try:
+                        async with get_db_session() as poll_session:
+                            p_row = (await poll_session.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+                            if p_row:
+                                ped = dict(p_row.extra_data or {})
+                                ped["auto_poll_sent"] = True
+                                ped["auto_poll_sent_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                                p_row.extra_data = ped
+                                await poll_session.commit()
+                    except Exception as p_err:
+                        logger.warning(f"Failed to persist auto_poll_sent flag for post #{post_id}: {p_err}")
             except Exception as poll_err:
                 logger.warning(f"Failed to send poll for post #{post_id}: {poll_err}")
 

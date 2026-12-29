@@ -194,7 +194,7 @@ def get_channel_post_footer(
     try:
         from src.config import get_settings
         settings = get_settings()
-        link = (channel_link or getattr(settings, "CHANNEL_LINK", "") or "").strip()
+        link = (channel_link or getattr(settings, "CHANNEL_LINK", "") or "https://t.me/+suDvkGpjBQwzN2Ey").strip()
         tpl = footer_template or getattr(settings, "CHANNEL_POST_FOOTER", None)
         if tpl:
             try:
@@ -203,7 +203,7 @@ def get_channel_post_footer(
                 pass
         return f'🚗 <a href="{link}">На колёсах</a> | <a href="{link}">Подписаться</a>'
     except Exception:
-        fallback_link = channel_link or ""
+        fallback_link = channel_link or "https://t.me/+suDvkGpjBQwzN2Ey"
         return f'🚗 <a href="{fallback_link}">На колёсах</a> | <a href="{fallback_link}">Подписаться</a>'
 
 
