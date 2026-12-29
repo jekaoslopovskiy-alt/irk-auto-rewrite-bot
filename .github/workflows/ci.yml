@@ -22,4 +22,10 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q src tests
       - name: Run unit tests
+        env:
+          BOT_TOKEN: "dummy-ci-bot-token"
+          EDITORIAL_CHAT_ID: "-1000000000000"
+          PUBLIC_CHANNEL_ID: "@ci_test_channel"
+          TELEGRAM_API_ID: "12345678"
+          TELEGRAM_API_HASH: "dummy-ci-api-hash"
         run: python -m unittest discover -s tests -q
