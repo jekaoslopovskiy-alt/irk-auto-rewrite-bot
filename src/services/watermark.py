@@ -17,7 +17,7 @@ from typing import Optional, Tuple, List, Dict, Any
 import uuid
 import httpx
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from loguru import logger
 from openai import AsyncOpenAI
 from src.config import Settings, get_settings
@@ -29,10 +29,11 @@ try:
     import cv2
     try:
         cv2.setNumThreads(2)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(f"cv2.setNumThreads skipped: {exc}")
     _OPENCV_AVAILABLE = True
 except ImportError:
+    cv2: Any = None
     _OPENCV_AVAILABLE = False
 
 
@@ -467,7 +468,7 @@ class WatermarkService:
         detected_boxes: Optional[List[Tuple[int, int, int, int]]] = None,
     ) -> np.ndarray:
         """High-precision foreign watermark removal across AI-detected boxes and common zones."""
-        if not _OPENCV_AVAILABLE:
+        if not _OPENCV_AVAILABLE or cv2 is None:
             return img_bgr
 
         h, w = img_bgr.shape[:2]
@@ -648,7 +649,7 @@ class WatermarkService:
     @staticmethod
     def _spatial_inpaint_photo(roi_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
         """Artifact-free photo inpainting: NS/TELEA blend + micro-grain match + soft feathered edge."""
-        if cv2.countNonZero(mask) == 0:
+        if not _OPENCV_AVAILABLE or cv2 is None or cv2.countNonZero(mask) == 0:
             return roi_bgr
         work = roi_bgr.copy()
         rh, rw = work.shape[:2]

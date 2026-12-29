@@ -987,7 +987,7 @@ class IngestionService:
         except Exception as seed_err:
             logger.warning(f"Could not seed RSS links from database: {seed_err}")
 
-        self._http_client = httpx.AsyncClient(
+        http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(30.0, connect=15.0),
             follow_redirects=True,
             headers={
@@ -995,13 +995,14 @@ class IngestionService:
             },
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
         )
+        self._http_client = http_client
 
         rss_sem = asyncio.Semaphore(4)
 
         async def _fetch_feed(url: str) -> tuple[str, Optional[httpx.Response], Optional[BaseException]]:
             async with rss_sem:
                 try:
-                    return url, await self._http_client.get(url), None
+                    return url, await http_client.get(url), None
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

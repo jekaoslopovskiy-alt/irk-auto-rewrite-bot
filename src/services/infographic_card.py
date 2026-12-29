@@ -96,8 +96,8 @@ def _draw_background_and_footer(base: Image.Image) -> ImageDraw.ImageDraw:
             with Image.open(str(wm_path)) as wm_src:
                 wm = wm_src.convert("RGBA").resize((46, 46), Image.Resampling.LANCZOS)
             base.paste(wm, (CARD_W - 76, bar_y + (FOOTER_H - 46) // 2), wm)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Footer watermark paste skipped: {exc}")
     return draw
 
 

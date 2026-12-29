@@ -37,10 +37,11 @@ try:
     import cv2
     try:
         cv2.setNumThreads(2)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(f"cv2.setNumThreads skipped: {exc}")
     _OPENCV_AVAILABLE = True
 except ImportError:
+    cv2: Any = None
     _OPENCV_AVAILABLE = False
 
 
@@ -910,6 +911,8 @@ class VideoWatermarkCleaner:
     @staticmethod
     def _build_donor_cache(mask: np.ndarray) -> Optional[Dict[str, Any]]:
         """Precompute static context ring and alignment template mask once per watermark spec."""
+        if not _OPENCV_AVAILABLE or cv2 is None:
+            return None
         rh, rw = mask.shape[:2]
         k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
         k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))

@@ -13,7 +13,7 @@ import re
 import uuid
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from aiogram import Bot
 from loguru import logger
