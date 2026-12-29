@@ -485,8 +485,8 @@ class AIRewriterService:
             try:
                 maybe_json = self._extract_json_payload(draft_post)
                 draft_post = str(maybe_json.get("formatted_post") or maybe_json.get("summary") or draft_post)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"JSON unwrap skipped for draft post: {exc}")
 
         # --- Step 3: Deterministic editorial linter + max 1 targeted repair ---
         if draft_post:

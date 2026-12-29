@@ -119,8 +119,8 @@ def _extract_callback_int(callback_data: Optional[str], index: int) -> Optional[
         parts = (callback_data or "").split(":")
         if len(parts) > index and parts[index].lstrip("-").isdigit():
             return int(parts[index])
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(f"Could not parse callback int from {callback_data!r}: {exc}")
     return None
 
 
@@ -1936,5 +1936,5 @@ async def cmd_owner_report_editorial(message: Message, bot: Bot) -> None:
             await status_msg.edit_text("📊 Готово! Отчёт за 7 дней отправлен вам в личку.")
         else:
             await status_msg.edit_text("⚠️ Не удалось отправить отчёт в личку (проверьте, что вы запускали бота командой /start).")
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(f"Could not update owner_report status message: {exc}")
