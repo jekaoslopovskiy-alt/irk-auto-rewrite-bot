@@ -15,6 +15,13 @@ import datetime
 import html
 import logging
 import os
+
+# Cap native math/CV thread pools early to reduce virtual memory overhead on 4-core hosts
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "2")
+
 import signal
 import sys
 import time
@@ -39,7 +46,9 @@ from src.config import Settings, get_settings
 from src.database.session import engine
 from src.services.ai_rewriter import get_ai_rewriter
 from src.services.evening_digest import EveningDigestService
+from src.services.analytics_report import AnalyticsReportService
 from src.services.fuel_digest import FuelDigestService
+from src.services.weekly_hotspots import WeeklyHotspotsService
 from src.services.listener import IngestionService
 from src.services.media_cleaner import MediaCleanerService
 from src.services.midday_digest import MiddayDigestService
@@ -187,6 +196,7 @@ async def _setup_bot_metadata(bot: Bot) -> None:
             BotCommand(command="weekly", description="Воскресный автодайджест"),
             BotCommand(command="rejected", description="Отклонённые фильтром новости"),
             BotCommand(command="max_status", description="Статус подключения канала MAX"),
+            BotCommand(command="owner_report", description="Отчёт за 7 дней (в личку)"),
         ]
         await bot.set_my_commands(commands=ed_commands, scope=BotCommandScopeChat(chat_id=ed_chat_id))
         logger.info("Telegram Bot editorial scope commands menu registered successfully.")
@@ -603,6 +613,17 @@ async def main() -> int:
     ingestion: IngestionService = IngestionService(on_post_ready_callback=on_post_ingested, bot=bot)
     await ingestion.start()
 
+    # 7.1 Setup Weekly Top-5 Accident Hotspots Infographic Service (Friday 18:00 local time)
+    weekly_hotspots: WeeklyHotspotsService = WeeklyHotspotsService(bot=bot)
+    await weekly_hotspots.start()
+
+    # 7.2 Setup Autonomous Metrics Collector & Private Owner DM Analytics Report (Sunday 20:00)
+    analytics_report: AnalyticsReportService = AnalyticsReportService(
+        bot=bot,
+        telethon_client_getter=lambda: ingestion.client,
+    )
+    await analytics_report.start()
+
     # 8. Mark pipeline ready and notify editorial staff
     is_running = True
     await _notify_editorial_startup(bot)
@@ -646,6 +667,16 @@ async def main() -> int:
             await asyncio.wait_for(media_cleaner.stop(), timeout=5.0)
         except Exception as e:
             logger.warning(f"Error stopping media cleaner: {e}")
+
+        try:
+            await asyncio.wait_for(analytics_report.stop(), timeout=5.0)
+        except Exception as e:
+            logger.warning(f"Error stopping analytics report: {e}")
+
+        try:
+            await asyncio.wait_for(weekly_hotspots.stop(), timeout=5.0)
+        except Exception as e:
+            logger.warning(f"Error stopping weekly hotspots: {e}")
 
         try:
             await asyncio.wait_for(fuel_digest.stop(), timeout=5.0)

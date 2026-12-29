@@ -28,7 +28,7 @@ from types import MappingProxyType
 from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 import httpx
-import imagehash
+import numpy as np
 from loguru import logger
 from openai import AsyncOpenAI
 from PIL import Image
@@ -213,6 +213,52 @@ def compute_token_overlap(
 # Image & Video Perceptual Hashing
 # ------------------------------------------------------------------
 
+def _build_dct_matrix(n: int = 32) -> np.ndarray:
+    """Precompute orthonormal DCT-II basis matrix for fast dependency-free pHash."""
+    mat = np.empty((n, n), dtype=np.float64)
+    scale0 = math.sqrt(1.0 / n)
+    scale_k = math.sqrt(2.0 / n)
+    for k in range(n):
+        alpha = scale0 if k == 0 else scale_k
+        for i in range(n):
+            mat[k, i] = alpha * math.cos((math.pi * (2 * i + 1) * k) / (2.0 * n))
+    return mat
+
+
+_DCT_32: np.ndarray = _build_dct_matrix(32)
+
+
+def _bits_to_hex(bits: np.ndarray) -> str:
+    """Pack a 64-bit boolean array (row-major) into a 16-char lowercase hex string."""
+    flat = np.asarray(bits, dtype=np.uint8).ravel()
+    val = 0
+    for b in flat:
+        val = (val << 1) | int(b)
+    return f"{val:016x}"
+
+
+def _dhash_hex(img: Image.Image, hash_size: int = 8) -> str:
+    """Compute perceptual difference hash (dHash) using Pillow + NumPy only."""
+    gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.LANCZOS)
+    pixels = np.asarray(gray, dtype=np.int16)
+    diff = pixels[:, 1:] > pixels[:, :-1]
+    return _bits_to_hex(diff)
+
+
+def _phash_hex(img: Image.Image, hash_size: int = 8) -> str:
+    """Compute perceptual DCT hash (pHash) using Pillow + NumPy only (no SciPy).
+
+    Excludes the DC coefficient [0, 0] from the median so uniform cards,
+    screenshots, and brightness-shifted copies stay stable across JPEG saves.
+    """
+    gray = img.convert("L").resize((32, 32), Image.Resampling.LANCZOS)
+    pixels = np.asarray(gray, dtype=np.float64)
+    dct = _DCT_32 @ pixels @ _DCT_32.T
+    low = dct[:hash_size, :hash_size]
+    med = float(np.median(low.ravel()[1:]))
+    return _bits_to_hex(low > med)
+
+
 def _center_crop_pil(img: Image.Image, keep_ratio: float = 0.72) -> Image.Image:
     """Return central crop of PIL Image to remain invariant to border bars & corner watermarks."""
     w, h = img.size
@@ -233,9 +279,9 @@ def compute_image_signature(image_path: Union[Path, str]) -> Optional[Dict[str, 
             return None
         with Image.open(path) as img:
             rgb = img.convert("RGB")
-            dhash_full = str(imagehash.dhash(rgb))
-            phash_full = str(imagehash.phash(rgb))
-            dhash_crop = str(imagehash.dhash(_center_crop_pil(rgb, 0.72)))
+            dhash_full = _dhash_hex(rgb)
+            phash_full = _phash_hex(rgb)
+            dhash_crop = _dhash_hex(_center_crop_pil(rgb, 0.72))
             return {
                 "kind": "photo",
                 "dhash": dhash_full,
@@ -301,8 +347,8 @@ def compute_video_signature(video_path: Union[Path, str], num_frames: int = 6) -
                 continue
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             pil_img = Image.fromarray(rgb)
-            dhash_full = str(imagehash.dhash(pil_img))
-            dhash_crop = str(imagehash.dhash(_center_crop_pil(pil_img, 0.72)))
+            dhash_full = _dhash_hex(pil_img)
+            dhash_crop = _dhash_hex(_center_crop_pil(pil_img, 0.72))
             frames_sigs.append({"dhash": dhash_full, "crop_dhash": dhash_crop})
 
         if not frames_sigs:

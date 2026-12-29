@@ -24,6 +24,9 @@ from src.config import Settings, get_settings
 from src.services.llm_client import build_async_openai_client
 from src.services.prompts import (
     ALTERNATIVE_TITLE_PROMPT_TEMPLATE,
+    CATEGORY_WRITER_PROMPTS,
+    CLASSIFY_POST_SYSTEM_PROMPT,
+    EDITORIAL_REPAIR_USER_PROMPT_TEMPLATE,
     EVENING_DIGEST_PROMPT_TEMPLATE,
     EVENING_TRAFFIC_PROMPT_TEMPLATE,
     FACT_CHECK_SYSTEM_PROMPT,
@@ -180,10 +183,137 @@ class AIRewriterService:
                 return json.loads(match.group(0))
             raise
 
-    async def rewrite_post(self, raw_text: str) -> Dict[str, Any]:
-        """
-        Rewrite raw incoming report using LLM.
-        Strictly requires neural network when STRICT_AI_REWRITE is enabled.
+    _RED_LIST_PATTERNS = (
+        (re.compile(r"подробност[ьи]\s+уточня[ею]тся", re.IGNORECASE), "Убрать штамп «подробности уточняются»"),
+        (re.compile(r"подробностей\s+пока\s+нет", re.IGNORECASE), "Убрать фразу-заглушку «подробностей пока нет»"),
+        (re.compile(r"обстоятельств[ао]\s+выясня[ею]тся", re.IGNORECASE), "Убрать штамп «обстоятельства выясняются»"),
+        (re.compile(r"информаци[яи]\s+уточня[ею]тся", re.IGNORECASE), "Убрать штамп «информация уточняется»"),
+        (re.compile(r"о\s+пострадавших[^.\n]{0,30}не\s+сообща[ею]тся", re.IGNORECASE), "Убрать фразу-заглушку «о пострадавших не сообщается»"),
+        (re.compile(r"о\s+затруднении\s+движения\s+не\s+сообща[ею]тся", re.IGNORECASE), "Убрать фразу-заглушку «о затруднении движения не сообщается»"),
+        (re.compile(r"дорожно-транспортн\w+\s+происшестви\w+", re.IGNORECASE), "Заменить канцеляризм «дорожно-транспортное происшествие» на «ДТП» или «авария»"),
+        (re.compile(r"водителям\s+рекомендуется", re.IGNORECASE), "Убрать шаблонный совет «водителям рекомендуется»"),
+        (re.compile(r"безопасн\w+\s+скоростн\w+\s+режим", re.IGNORECASE), "Убрать штамп «безопасный скоростной режим»"),
+        (re.compile(r"будьте\s+внимательн\w+\s+на\s+этом\s+участке", re.IGNORECASE), "Убрать дежурную фразу «будьте внимательны на этом участке»"),
+        (re.compile(r"бьют\s+тревогу", re.IGNORECASE), "Убрать штамп «бьют тревогу»"),
+        (re.compile(r"разыгралась\s+настоящая\s+комедия", re.IGNORECASE), "Убрать штамп «разыгралась настоящая комедия»"),
+        (re.compile(r"стал\s+звездой\s+интернета", re.IGNORECASE), "Убрать выдумку/штамп «стал звездой интернета»"),
+        (re.compile(r"видео\s+(?:мгновенно\s+)?разлетелось", re.IGNORECASE), "Убрать выдумку «видео разлетелось»"),
+        (re.compile(r"просят\s+прекратить\s+этот\s+беспредел", re.IGNORECASE), "Убрать заезженный штамп «просят прекратить этот беспредел»"),
+    )
+
+    _POLL_VETO_RE = re.compile(
+        r"погиб|смертельн|на\s+смерть|труп|скончал|реб[её]н[оа]к\s+пострад|дети\s+пострад",
+        re.IGNORECASE,
+    )
+
+    _TOPONYM_BUG_PATTERNS = (
+        (re.compile(r"ул\.\s*Версаль|улиц[аеу]\s+Версаль", re.IGNORECASE), "Топонимическая ошибка: «Версаль» — это ТЦ «Версаль» (ул. Академическая), а не улица"),
+        (re.compile(r"ул\.\s*Батарейн|улиц[аеу]\s+Батарейн", re.IGNORECASE), "Топонимическая ошибка: писать «в микрорайоне Батарейная» / «в районе ст. Батарейная», а не «ул. Батарейная»"),
+        (re.compile(r"ул\.\s*Кайск[а-я]+\s+Профсоюзн", re.IGNORECASE), "Топонимическая ошибка: это перекрёсток ул. Кайской и Профсоюзной, а не одна улица"),
+        (re.compile(r"\bна\s+Иркутск-2\b", re.IGNORECASE), "Ошибка предлога/падежа: писать «в Иркутске-2» или «во Втором Иркутске»"),
+    )
+
+    @staticmethod
+    def _clean_source_length(raw_text: str) -> int:
+        """Compute meaningful source text length without hashtags, @mentions, and URLs."""
+        s = re.sub(r"https?://\S+|t\.me/\S+", "", raw_text or "")
+        s = re.sub(r"@\w+", "", s)
+        s = re.sub(r"#\w+", "", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        return len(s)
+
+    def _build_editorial_context(
+        self,
+        raw_text: str,
+        *,
+        media_summary: Optional[str] = None,
+        source_name: Optional[str] = None,
+        original_created_at: Optional[datetime.datetime] = None,
+        hot_cluster_count: int = 0,
+        extra_source_snippets: Optional[List[str]] = None,
+    ) -> tuple[str, bool]:
+        """Build metadata context (source, media, local timestamps, short-caption flag) for editorial prompts."""
+        tz = getattr(self.settings, "tz", datetime.timezone(datetime.timedelta(hours=8)))
+        now_local = datetime.datetime.now(tz)
+        clean_len = self._clean_source_length(raw_text)
+        is_short_caption = clean_len < 110
+
+        lines: List[str] = [
+            f"Текущее время публикации (Иркутск): {now_local.strftime('%d.%m.%Y %H:%M')}",
+        ]
+        if original_created_at is not None:
+            orig_dt = original_created_at
+            if orig_dt.tzinfo is None:
+                orig_dt = orig_dt.replace(tzinfo=datetime.timezone.utc)
+            orig_local = orig_dt.astimezone(tz)
+            lines.append(f"Время оригинала (Иркутск): {orig_local.strftime('%d.%m.%Y %H:%M')}")
+        if source_name:
+            lines.append(f"Источник: {source_name}")
+        if media_summary:
+            lines.append(f"Медиа к посту: {media_summary}")
+        lines.append(f"Длина полезного текста исходника: {clean_len} симв.")
+        if is_short_caption:
+            lines.append(
+                "РЕЖИМ КОРОТКОЙ ПОДПИСИ: ДА — не раздувай пост, 1 заголовок + 1–2 коротких предложения строго по фактам (до 260 симв. до хештегов), без блока «Место/Участники/Проезд»."
+            )
+        if hot_cluster_count >= 2:
+            lines.append(
+                f"ГЛАВНАЯ ТЕМА ЧАСА: событие подтвердили уже {hot_cluster_count} независимых источника. "
+                "Собери одну цельную, точную сводку из проверенных фактов (без штампа «молния!» и без выдумок)."
+            )
+            snippets = [str(s).strip()[:300] for s in (extra_source_snippets or []) if str(s).strip()]
+            for idx, snip in enumerate(snippets[:3], 1):
+                lines.append(f"Дополнительное сообщение #{idx}: {snip}")
+        return "\n".join(lines), is_short_caption
+
+    def _audit_draft_post(
+        self,
+        raw_text: str,
+        draft_text: str,
+        is_short_caption: bool = False,
+    ) -> List[str]:
+        """Deterministic editorial linter catching red-list clichés, Irkutsk toponym errors, and bloat."""
+        if not draft_text:
+            return []
+        plain = re.sub(r"<[^>]+>", "", draft_text)
+        issues: List[str] = []
+
+        for pat, msg in self._RED_LIST_PATTERNS:
+            if pat.search(plain):
+                issues.append(msg)
+
+        for pat, msg in self._TOPONYM_BUG_PATTERNS:
+            if pat.search(plain):
+                issues.append(msg)
+
+        # Short-caption bloat check: short source (<90 chars) expanded into >360 chars body
+        clean_src_len = self._clean_source_length(raw_text)
+        if is_short_caption and clean_src_len < 90:
+            body_no_tags = re.sub(r"#\w+", "", plain)
+            body_no_tags = re.sub(r"На колёсах\s*\|\s*Подписаться.*", "", body_no_tags, flags=re.IGNORECASE | re.DOTALL)
+            body_no_tags = re.sub(r"\s+", " ", body_no_tags).strip()
+            if len(body_no_tags) > 360:
+                issues.append(
+                    f"Текст сильно раздут ({len(body_no_tags)} симв. при коротком исходнике {clean_src_len} симв.) — высокий риск выдумки. Сократи до 1 заголовка и 1–2 точных предложений (до 260 симв.)."
+                )
+
+        # Deduplicate while preserving order
+        return list(dict.fromkeys(issues))
+
+    async def rewrite_post(
+        self,
+        raw_text: str,
+        *,
+        media_summary: Optional[str] = None,
+        source_name: Optional[str] = None,
+        original_created_at: Optional[datetime.datetime] = None,
+        hot_cluster_count: int = 0,
+        extra_source_snippets: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Two-step editorial pipeline:
+        1) Classify, filter spam, and extract verified facts (JSON, temp=0.1).
+        2) Write category-specific Telegram HTML post (plain HTML, temp=0.45/0.55).
+        3) Deterministic editorial linter with at most 1 targeted repair call.
         """
         if not self.client or not self.api_key or "xxxx" in self.api_key:
             if getattr(self.settings, "STRICT_AI_REWRITE", True):
@@ -202,35 +332,53 @@ class AIRewriterService:
             logger.info("LLM API key not configured or is placeholder. Using rule-based fallback rewriter.")
             return self._fallback_rewrite(raw_text)
 
+        editorial_ctx, is_short_heuristic = self._build_editorial_context(
+            raw_text,
+            media_summary=media_summary,
+            source_name=source_name,
+            original_created_at=original_created_at,
+            hot_cluster_count=hot_cluster_count,
+            extra_source_snippets=extra_source_snippets,
+        )
+        classify_user_prompt = (
+            f"КОНТЕКСТ:\n{editorial_ctx}\n\n"
+            f"ИСХОДНОЕ СООБЩЕНИЕ:\n{raw_text}"
+        )
+
+        # --- Step 1: Classify & extract verified facts (JSON, temperature=0.1) ---
+        parsed_data: Optional[Dict[str, Any]] = None
+        used_model: Optional[str] = None
+        last_exc: Optional[Exception] = None
+
         async with self._concurrency_semaphore:
             candidate_models = self._get_candidate_models()
-            last_exc: Optional[Exception] = None
             max_retries = max(1, getattr(self.settings, "LLM_MAX_RETRIES", 2))
 
             for model in candidate_models:
                 for attempt in range(max_retries):
                     try:
-                        prompt_content = REWRITE_USER_PROMPT_TEMPLATE.format(raw_text=raw_text)
-                        
-                        # Try with structured json_object, fallback to standard if unsupported
                         try:
                             response = await self.client.chat.completions.create(
                                 model=model,
-                                temperature=self.settings.LLM_TEMPERATURE,
+                                temperature=0.1,
                                 response_format={"type": "json_object"},
                                 messages=[
-                                    {"role": "system", "content": IRKUTSK_EDITORIAL_SYSTEM_PROMPT},
-                                    {"role": "user", "content": prompt_content},
+                                    {"role": "system", "content": CLASSIFY_POST_SYSTEM_PROMPT},
+                                    {"role": "user", "content": classify_user_prompt},
                                 ],
                             )
                         except Exception as format_err:
                             if "response_format" in str(format_err).lower() or "400" in str(format_err):
                                 response = await self.client.chat.completions.create(
                                     model=model,
-                                    temperature=self.settings.LLM_TEMPERATURE,
+                                    temperature=0.1,
                                     messages=[
-                                        {"role": "system", "content": IRKUTSK_EDITORIAL_SYSTEM_PROMPT + "\nВАЖНО: Ответ СТРОГО в формате валидного JSON без markdown."},
-                                        {"role": "user", "content": prompt_content},
+                                        {
+                                            "role": "system",
+                                            "content": CLASSIFY_POST_SYSTEM_PROMPT
+                                            + "\nВАЖНО: Ответ СТРОГО в формате валидного JSON без markdown.",
+                                        },
+                                        {"role": "user", "content": classify_user_prompt},
                                     ],
                                 )
                             else:
@@ -238,95 +386,190 @@ class AIRewriterService:
 
                         content = (response.choices[0].message.content or "{}").strip()
                         parsed_data = self._extract_json_payload(content)
-
-                        is_ad = bool(parsed_data.get("is_ad_or_spam", False))
-                        is_relevant = bool(parsed_data.get("is_relevant", True))
-                        rejection_reason = parsed_data.get("rejection_reason")
-
-                        if is_ad or not is_relevant:
-                            reason = rejection_reason or "Отклонено AI (реклама, спам или не относится к дорожной тематике)"
-                            logger.info(f"AI Filter rejected message: {reason}")
-                            return {
-                                "is_rejected": True,
-                                "rejection_reason": reason,
-                                "title": None,
-                                "cleaned_text": None,
-                                "location": parsed_data.get("location"),
-                                "vehicles": parsed_data.get("vehicles"),
-                                "traffic_status": parsed_data.get("traffic_status"),
-                                "summary": parsed_data.get("summary", ""),
-                                "suggested_poll": None,
-                            }
-
-                        formatted_post = parsed_data.get("formatted_post")
-                        title = parsed_data.get("title", "")
-                        if not formatted_post:
-                            formatted_post = self._build_post_from_parts(parsed_data)
-
-                        formatted_post = to_telegram_html(formatted_post)
-                        channel_link = getattr(self.settings, "CHANNEL_LINK", None)
-                        formatted_post = append_channel_footer(formatted_post, channel_link=channel_link)
-
-                        if (not title or title == "🚗 Дорожная обстановка в Иркутске") and formatted_post:
-                            first_line = formatted_post.strip().split("\n")[0].strip()
-                            clean_line = re.sub(r"<[^>]+>", "", first_line).strip()
-                            if clean_line:
-                                title = clean_line
-                        title = strip_asterisks(title)
-                        if not title:
-                            title = "🚗 Дорожная обстановка в Иркутске"
-
-                        logger.info(f"Successfully rewritten post using model: {model}")
-                        poll_data = parsed_data.get("suggested_poll")
-                        valid_poll = poll_data if isinstance(poll_data, dict) and "question" in poll_data else None
-
-                        return {
-                            "is_rejected": False,
-                            "rejection_reason": None,
-                            "title": title,
-                            "cleaned_text": formatted_post,
-                            "location": parsed_data.get("location", "Иркутск"),
-                            "vehicles": parsed_data.get("vehicles", "Уточняется"),
-                            "traffic_status": parsed_data.get("traffic_status", "Движение в штатном режиме"),
-                            "summary": parsed_data.get("summary", ""),
-                            "suggested_poll": valid_poll,
-                            "news_category": parsed_data.get("news_category", "regional_incident"),
-                        }
-
+                        used_model = model
+                        break
                     except (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError) as net_err:
                         last_exc = net_err
                         if attempt < max_retries - 1:
                             wait_time = 2 ** (attempt + 1)
                             logger.warning(
-                                f"LLM API network/quota issue with {model} (attempt {attempt+1}/{max_retries}): {net_err}. Backoff {wait_time}s..."
+                                f"LLM API network/quota issue in classify step on {model} (attempt {attempt+1}/{max_retries}): {net_err}. Backoff {wait_time}s..."
                             )
                             await asyncio.sleep(wait_time)
                         else:
-                            logger.warning(f"Exhausted retries for {model} on network/quota issue: {net_err}. Trying next candidate...")
+                            logger.warning(f"Exhausted retries in classify step for {model}: {net_err}")
                     except json.JSONDecodeError as json_err:
                         last_exc = json_err
-                        logger.warning(f"Failed to parse JSON response from {model}: {json_err}. Trying next candidate...")
+                        logger.warning(f"Failed to parse classify JSON from {model}: {json_err}. Trying next candidate...")
                         break
                     except Exception as exc:
                         last_exc = exc
-                        logger.warning(f"Model {model} failed: {exc}. Trying next candidate...")
+                        logger.warning(f"Model {model} failed in classify step: {exc}. Trying next candidate...")
                         break
+                if parsed_data is not None:
+                    break
 
-        logger.error(f"All LLM candidate models failed: {last_exc}.")
-        if getattr(self.settings, "STRICT_AI_REWRITE", True):
-            logger.error("STRICT AI REWRITE: Neural network call failed. Suppressing template fallback to ensure only neural rewrites.")
+        if parsed_data is None:
+            logger.error(f"All LLM candidate models failed in classify step: {last_exc}.")
+            if getattr(self.settings, "STRICT_AI_REWRITE", True):
+                logger.error("STRICT AI REWRITE: Neural network call failed. Suppressing template fallback to ensure only neural rewrites.")
+                return {
+                    "is_rejected": True,
+                    "rejection_reason": f"Сбой нейросети: {last_exc}",
+                    "title": None,
+                    "cleaned_text": None,
+                    "location": None,
+                    "vehicles": None,
+                    "traffic_status": None,
+                    "summary": "",
+                    "suggested_poll": None,
+                }
+            return self._fallback_rewrite(raw_text)
+
+        is_ad = bool(parsed_data.get("is_ad_or_spam", False))
+        is_relevant = bool(parsed_data.get("is_relevant", True))
+        rejection_reason = parsed_data.get("rejection_reason")
+
+        if is_ad or not is_relevant:
+            reason = rejection_reason or "Отклонено AI (реклама, спам или не относится к дорожной тематике)"
+            logger.info(f"AI Filter rejected message: {reason}")
             return {
                 "is_rejected": True,
-                "rejection_reason": f"Сбой нейросети: {last_exc}",
+                "rejection_reason": reason,
                 "title": None,
                 "cleaned_text": None,
-                "location": None,
-                "vehicles": None,
-                "traffic_status": None,
-                "summary": "",
+                "location": parsed_data.get("location"),
+                "vehicles": parsed_data.get("vehicles"),
+                "traffic_status": parsed_data.get("traffic_status"),
+                "summary": parsed_data.get("summary", ""),
                 "suggested_poll": None,
             }
-        return self._fallback_rewrite(raw_text)
+
+        news_category = str(parsed_data.get("news_category") or "regional_incident").strip()
+        if news_category not in CATEGORY_WRITER_PROMPTS:
+            news_category = "regional_incident"
+
+        is_short_caption = bool(is_short_heuristic or parsed_data.get("is_short_caption"))
+        facts_list = parsed_data.get("facts")
+        if isinstance(facts_list, list):
+            facts_text = "\n".join(f"- {str(f).strip()}" for f in facts_list if str(f).strip())
+        else:
+            facts_text = ""
+
+        # --- Step 2: Category-specific editorial writer (plain HTML, dynamic temperature) ---
+        writer_system_prompt = CATEGORY_WRITER_PROMPTS[news_category]
+        writer_temp = 0.55 if news_category in ("road_curiosity", "eyewitness_complaint", "car_release") else 0.45
+        writer_user_parts = [
+            f"КОНТЕКСТ:\n{editorial_ctx}",
+            f"ИСХОДНОЕ СООБЩЕНИЕ:\n{raw_text}",
+        ]
+        if facts_text:
+            writer_user_parts.append(f"ПРОВЕРЕННЫЕ ФАКТЫ (ИСПОЛЬЗУЙ ТОЛЬКО ИХ):\n{facts_text}")
+        if is_short_caption:
+            writer_user_parts.append(
+                "НАПОМИНАНИЕ: Это короткая подпись. Напиши компактно: заголовок в <b>...</b> + 1–2 точных предложения + 1–2 хештега."
+            )
+        writer_user_prompt = "\n\n".join(writer_user_parts)
+
+        draft_post = await self._chat_completion_with_retry(
+            messages=[
+                {"role": "system", "content": writer_system_prompt},
+                {"role": "user", "content": writer_user_prompt},
+            ],
+            temperature=writer_temp,
+            max_tokens=1200,
+        )
+
+        # If model accidentally wrapped HTML in JSON, unwrap it safely
+        if draft_post and draft_post.strip().startswith("{") and "}" in draft_post:
+            try:
+                maybe_json = self._extract_json_payload(draft_post)
+                draft_post = str(maybe_json.get("formatted_post") or maybe_json.get("summary") or draft_post)
+            except Exception:
+                pass
+
+        # --- Step 3: Deterministic editorial linter + max 1 targeted repair ---
+        if draft_post:
+            issues = self._audit_draft_post(raw_text, draft_post, is_short_caption=is_short_caption)
+            if issues:
+                logger.info(f"Editorial linter flagged {len(issues)} issue(s): {issues}. Running 1-shot repair.")
+                issues_str = "\n".join(f"- {iss}" for iss in issues)
+                repair_prompt = EDITORIAL_REPAIR_USER_PROMPT_TEMPLATE.format(
+                    issues=issues_str,
+                    raw_text=raw_text,
+                    draft_text=draft_post,
+                )
+                repaired = await self._chat_completion_with_retry(
+                    messages=[
+                        {"role": "system", "content": writer_system_prompt},
+                        {"role": "user", "content": repair_prompt},
+                    ],
+                    temperature=0.25,
+                    max_tokens=1200,
+                )
+                if repaired and len(repaired.strip()) > 20:
+                    draft_post = repaired.strip()
+
+        formatted_post = (draft_post or "").strip() or parsed_data.get("formatted_post")
+        if not formatted_post:
+            formatted_post = self._build_post_from_parts(parsed_data)
+
+        formatted_post = to_telegram_html(formatted_post)
+        channel_link = getattr(self.settings, "CHANNEL_LINK", None)
+        formatted_post = append_channel_footer(formatted_post, channel_link=channel_link)
+
+        title = str(parsed_data.get("title") or parsed_data.get("title_hint") or "").strip()
+        if formatted_post:
+            first_line = formatted_post.strip().split("\n")[0].strip()
+            clean_line = re.sub(r"<[^>]+>", "", first_line).strip()
+            if clean_line:
+                title = clean_line
+        title = strip_asterisks(title)
+        if not title:
+            title = "🚗 Дорожная обстановка в Иркутске"
+
+        logger.info(
+            f"Successfully rewritten post using model: {used_model} (two-step, category={news_category}, short={is_short_caption})"
+        )
+        poll_data = parsed_data.get("suggested_poll")
+        valid_poll = poll_data if isinstance(poll_data, dict) and "question" in poll_data else None
+        summary_val = parsed_data.get("summary") or (facts_text[:250] if facts_text else "")
+
+        raw_poll_worthy = bool(parsed_data.get("poll_worthy", False))
+        poll_question = str(parsed_data.get("poll_question") or "").strip()[:140]
+        raw_opts = parsed_data.get("poll_options")
+        clean_opts: List[str] = []
+        if isinstance(raw_opts, list):
+            clean_opts = [str(o).strip()[:100] for o in raw_opts if str(o).strip()][:4]
+
+        # Deterministic safety veto: never attach auto-polls to tragedies/fatalities
+        combined_check = f"{raw_text} {formatted_post}"
+        has_tragedy = bool(self._POLL_VETO_RE.search(combined_check))
+        poll_worthy = (
+            raw_poll_worthy
+            and not has_tragedy
+            and bool(poll_question)
+            and 3 <= len(clean_opts) <= 4
+        )
+        if not poll_worthy:
+            poll_question = ""
+            clean_opts = []
+
+        return {
+            "is_rejected": False,
+            "rejection_reason": None,
+            "title": title,
+            "cleaned_text": formatted_post,
+            "location": parsed_data.get("location") or "Иркутск",
+            "vehicles": parsed_data.get("vehicles") or None,
+            "traffic_status": parsed_data.get("traffic_status") or None,
+            "summary": summary_val,
+            "suggested_poll": valid_poll,
+            "news_category": news_category,
+            "poll_worthy": poll_worthy,
+            "poll_question": poll_question or None,
+            "poll_options": clean_opts or None,
+        }
 
     async def generate_alternative_title(self, text: str, current_title: Optional[str] = None) -> str:
         """Generate a punchy alternative headline with emoji."""
@@ -643,10 +886,16 @@ class AIRewriterService:
             )
 
         # Step 1: Generate draft via DeepSeek / LLM
+        recent_incidents_text = (
+            "\n".join(facts_lines)
+            if facts_lines
+            else "За прошедшие сутки крупных происшествий, ДТП и перекрытий в базе не зафиксировано."
+        )
         prompt = MORNING_DIGEST_USER_PROMPT_TEMPLATE.format(
             date_str=date_str,
             traffic_summary=traffic_summary,
             weather_summary=weather_summary,
+            recent_incidents=recent_incidents_text,
         )
         system_prompt = MORNING_DIGEST_SYSTEM_PROMPT.format(date_str=date_str)
 
@@ -765,14 +1014,20 @@ class AIRewriterService:
             elif hint:
                 traffic_summary = hint
 
+        recent_incidents_text = (
+            incidents_summary.strip()
+            if (incidents_summary or "").strip()
+            else "За последние часы крупных аварий, перекрытий и сообщений о заторах в базе не зафиксировано."
+        )
         prompt = EVENING_TRAFFIC_PROMPT_TEMPLATE.format(
             date_str=date_str,
             traffic_summary=traffic_summary,
+            recent_incidents=recent_incidents_text,
         )
         content = await self._chat_completion_with_retry(
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=2000,
+            temperature=0.25,
+            max_tokens=1500,
         )
         return to_telegram_html(content) if content else get_default_evening_traffic_text(date_str, traffic_summary=traffic_summary)
 
@@ -796,14 +1051,20 @@ class AIRewriterService:
             elif hint:
                 traffic_summary = hint
 
+        recent_incidents_text = (
+            incidents_summary.strip()
+            if (incidents_summary or "").strip()
+            else "За последние часы крупных аварий, перекрытий и сообщений о заторах в базе не зафиксировано."
+        )
         prompt = MIDDAY_TRAFFIC_PROMPT_TEMPLATE.format(
             date_str=date_str,
             traffic_summary=traffic_summary,
+            recent_incidents=recent_incidents_text,
         )
         content = await self._chat_completion_with_retry(
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=2000,
+            temperature=0.25,
+            max_tokens=1500,
         )
         return to_telegram_html(content) if content else get_default_midday_traffic_text(date_str, traffic_summary=traffic_summary)
 
@@ -811,12 +1072,20 @@ class AIRewriterService:
         """Generate a cohesive daily evening traffic retrospective for Irkutsk (21:00 local time)."""
         now = datetime.datetime.now(self.settings.tz)
         date_str = now.strftime("%d.%m.%Y")
-        prompt = EVENING_DIGEST_PROMPT_TEMPLATE.format(date_str=date_str)
+        recent_incidents_text = (
+            events_summary.strip()
+            if (events_summary or "").strip()
+            else "Проверенных дорожных сводок за день в переданном контексте нет."
+        )
+        prompt = EVENING_DIGEST_PROMPT_TEMPLATE.format(
+            date_str=date_str,
+            recent_incidents=recent_incidents_text,
+        )
 
         content = await self._chat_completion_with_retry(
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.4,
-            max_tokens=2500,
+            temperature=0.3,
+            max_tokens=2000,
         )
         return to_telegram_html(content) if content else get_default_evening_digest_text(date_str)
 

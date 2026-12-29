@@ -267,6 +267,44 @@ class EveningDigestService:
         logger.error(f"Failed to deliver {label} #{post_id} to editorial group.")
         return None
 
+
+    async def _fetch_recent_road_incidents(self, hours: int = 3) -> str:
+        """Load recent verified local road incidents from DB for honest evening traffic summaries."""
+        try:
+            period_start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+            lines: List[str] = []
+            async with get_db_session() as session:
+                stmt = (
+                    select(Post)
+                    .where(Post.created_at >= period_start)
+                    .where(
+                        Post.moderation_status.in_([
+                            ModerationStatus.PUBLISHED,
+                            ModerationStatus.QUEUED,
+                            ModerationStatus.PENDING,
+                        ])
+                    )
+                    .order_by(Post.created_at.desc())
+                    .limit(20)
+                )
+                rows = (await session.execute(stmt)).scalars().all()
+                for p in rows:
+                    extra = p.extra_data or {}
+                    if any(extra.get(k) for k in ("is_morning_digest", "is_midday_traffic", "is_evening_traffic", "is_evening_digest", "is_fuel_digest")):
+                        continue
+                    cat = str(extra.get("news_category") or "").lower()
+                    if cat in ("car_release", "federal_auto_news", "road_curiosity", "ad"):
+                        continue
+                    headline = str(p.title or (p.raw_text or "")[:140]).replace("\n", " ").strip()
+                    if headline:
+                        lines.append(f"- {headline}")
+                    if len(lines) >= 6:
+                        break
+            return "\n".join(lines)
+        except Exception as exc:
+            logger.debug(f"Could not fetch recent road incidents for evening digest: {exc}")
+            return ""
+
     async def create_and_send_evening_traffic(self, reuse_pending: bool = False) -> Optional[int]:
         """Fetch live Yandex traffic, generate evening rush hour briefing, and deliver."""
         try:
@@ -278,8 +316,9 @@ class EveningDigestService:
                 if traffic_info:
                     logger.info(f"Retrieved live Yandex Traffic for Evening: {traffic_info.get('summary')}")
 
+                incidents_summary = await self._fetch_recent_road_incidents(hours=3)
                 text = await self.ai_rewriter.generate_evening_traffic(
-                    incidents_summary="",
+                    incidents_summary=incidents_summary,
                     traffic_info=traffic_info,
                 )
 
@@ -337,7 +376,8 @@ class EveningDigestService:
         try:
             post_id: Optional[int] = self._retro_pending_post_id if reuse_pending else None
             if post_id is None:
-                digest_text = await self.ai_rewriter.generate_evening_digest(events_summary="")
+                events_summary = await self._fetch_recent_road_incidents(hours=14)
+                digest_text = await self.ai_rewriter.generate_evening_digest(events_summary=events_summary)
 
                 async with get_db_session() as session:
                     source_id_str = "evening_digest"

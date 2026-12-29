@@ -23,6 +23,7 @@ import feedparser
 import httpx
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.network import ConnectionTcpMTProxyRandomizedIntermediate
@@ -49,6 +50,77 @@ from src.services.deduplication import (
     get_deduplication_service,
 )
 from src.services.watermark import WatermarkService, get_watermark_service
+
+
+
+
+async def _record_hot_cluster_hit(
+    session: Any,
+    parent_post_id: int,
+    source_identifier: str,
+    source_name: str,
+    raw_text: str,
+    max_age_hours: int = 6,
+) -> bool:
+    """Increment hot-topic cluster metadata on parent post when a distinct source reports the same event."""
+    if not parent_post_id or not source_identifier:
+        return False
+    parent = (
+        await session.execute(
+            select(Post).options(selectinload(Post.source)).where(Post.id == parent_post_id)
+        )
+    ).scalar_one_or_none()
+    if parent is None:
+        return False
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    if parent.created_at is not None:
+        p_dt = parent.created_at
+        if p_dt.tzinfo is None:
+            p_dt = p_dt.replace(tzinfo=datetime.timezone.utc)
+        if (now_utc - p_dt).total_seconds() > max_age_hours * 3600:
+            return False
+
+    parent_src_ident = (parent.source.identifier if parent.source else "") or ""
+    parent_src_name = (parent.source.name if parent.source else parent_src_ident) or ""
+    inc_ident = source_identifier.strip().lower()
+    if inc_ident == parent_src_ident.strip().lower():
+        return False
+
+    ed = dict(parent.extra_data or {})
+    cluster_sources: List[str] = list(ed.get("cluster_sources") or [])
+    if parent_src_ident and parent_src_ident.strip().lower() not in [s.lower() for s in cluster_sources]:
+        cluster_sources.insert(0, parent_src_ident)
+    if inc_ident in [s.lower() for s in cluster_sources]:
+        return False
+    cluster_sources.append(source_identifier)
+
+    cluster_names: List[str] = list(ed.get("cluster_source_names") or [])
+    if parent_src_name and parent_src_name not in cluster_names:
+        cluster_names.insert(0, parent_src_name)
+    if source_name and source_name not in cluster_names:
+        cluster_names.append(source_name)
+
+    snippets: List[str] = list(ed.get("cluster_snippets") or [])
+    snip = (raw_text or "").strip()[:300]
+    if snip and snip != "[Без текста / только медиа]" and snip not in snippets and len(snippets) < 3:
+        snippets.append(snip)
+
+    ed["cluster_sources"] = cluster_sources
+    ed["cluster_source_names"] = cluster_names
+    ed["cluster_count"] = len(cluster_sources)
+    ed["cluster_snippets"] = snippets
+    if len(cluster_sources) >= 2:
+        ed["is_hot_topic"] = True
+        if not ed.get("hot_detected_at"):
+            ed["hot_detected_at"] = now_utc.isoformat()
+
+    parent.extra_data = ed
+    logger.info(
+        f"Hot-topic cluster updated for post #{parent_post_id}: "
+        f"{ed['cluster_count']} distinct sources ({cluster_sources}), is_hot_topic={ed.get('is_hot_topic')}"
+    )
+    return True
 
 
 class IngestionService:
@@ -715,6 +787,14 @@ class IngestionService:
                     status = ModerationStatus.DUPLICATE if is_dup else ModerationStatus.PENDING
                     if is_dup:
                         logger.info(f"Skipping AI rewrite & watermarking for duplicate post (matches ID {dup_id}, {reason})")
+                        if dup_id is not None:
+                            await _record_hot_cluster_hit(
+                                session=session,
+                                parent_post_id=dup_id,
+                                source_identifier=source_identifier,
+                                source_name=source_name,
+                                raw_text=raw_text,
+                            )
 
                 stmt = select(Source).where(Source.identifier == source_identifier)
                 source_row = (await session.execute(stmt)).scalar_one_or_none()
@@ -793,7 +873,20 @@ class IngestionService:
         title: Optional[str] = None
 
         if raw_text:
-            ai_data = await self.ai_rewriter.rewrite_post(raw_text)
+            photo_cnt = sum(1 for item in downloaded_media if item.get("media_type") == MediaType.PHOTO)
+            video_cnt = sum(1 for item in downloaded_media if item.get("media_type") == MediaType.VIDEO)
+            media_parts = []
+            if photo_cnt:
+                media_parts.append(f"фото ({photo_cnt} шт.)")
+            if video_cnt:
+                media_parts.append(f"видео ({video_cnt} шт.)")
+            media_summary = ", ".join(media_parts) if media_parts else "без медиа"
+            ai_data = await self.ai_rewriter.rewrite_post(
+                raw_text,
+                media_summary=media_summary,
+                source_name=source_name,
+                original_created_at=getattr(primary_msg, "date", None),
+            )
             if ai_data.get("is_rejected"):
                 status = ModerationStatus.REJECTED
                 rejection_reason = ai_data.get("rejection_reason") or "Отклонено AI-фильтром"
@@ -816,14 +909,27 @@ class IngestionService:
             title = ai_data.get("title")
 
         # Post is accepted (PENDING) -> apply watermark cleaning & branding ONLY now
-        for item in downloaded_media:
-            fpath = item["file_path"]
-            mtype = item["media_type"]
-            try:
-                if mtype == MediaType.PHOTO:
+        photo_sem = asyncio.Semaphore(3)
+
+        async def _wm_photo(media_item: Dict[str, Any]) -> None:
+            fpath = media_item["file_path"]
+            async with photo_sem:
+                try:
                     await self.watermark_service.apply_watermark_to_image(fpath)
-                elif mtype == MediaType.VIDEO:
-                    await self.watermark_service.apply_watermark_to_video(fpath)
+                    media_item["file_size"] = os.path.getsize(fpath) if os.path.exists(fpath) else media_item["file_size"]
+                except Exception as wm_err:
+                    logger.warning(f"Watermark processing failed for {fpath}: {wm_err}")
+
+        photo_items = [it for it in downloaded_media if it.get("media_type") == MediaType.PHOTO]
+        if photo_items:
+            await asyncio.gather(*(_wm_photo(it) for it in photo_items))
+
+        for item in downloaded_media:
+            if item.get("media_type") != MediaType.VIDEO:
+                continue
+            fpath = item["file_path"]
+            try:
+                await self.watermark_service.apply_watermark_to_video(fpath)
                 item["file_size"] = os.path.getsize(fpath) if os.path.exists(fpath) else item["file_size"]
             except Exception as wm_err:
                 logger.warning(f"Watermark processing failed for {fpath}: {wm_err}")
@@ -890,16 +996,47 @@ class IngestionService:
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
         )
 
-        while self._is_running:
-            for feed_url in self.settings.RSS_FEEDS:
+        rss_sem = asyncio.Semaphore(4)
+
+        async def _fetch_feed(url: str) -> tuple[str, Optional[httpx.Response], Optional[BaseException]]:
+            async with rss_sem:
                 try:
-                    resp = await self._http_client.get(feed_url)
-                    if resp.status_code != 200:
-                        fail_cnt = self._rss_fail_counts.get(feed_url, 0) + 1
-                        self._rss_fail_counts[feed_url] = fail_cnt
-                        if fail_cnt == 1 or fail_cnt % 10 == 0:
-                            logger.warning(f"RSS feed {feed_url} returned HTTP {resp.status_code} (failures: {fail_cnt})")
-                        continue
+                    return url, await self._http_client.get(url), None
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return url, None, exc
+
+        auto_keywords = ("дтп", "авария", "пробк", "тракт", "мост", "гибдд", "дорог", "транспорт")
+
+        while self._is_running:
+            feed_urls = list(self.settings.RSS_FEEDS)
+            try:
+                fetch_results = await asyncio.gather(*(_fetch_feed(u) for u in feed_urls))
+            except asyncio.CancelledError:
+                return
+
+            for feed_url, resp, rss_err in fetch_results:
+                if rss_err is not None:
+                    fail_cnt = self._rss_fail_counts.get(feed_url, 0) + 1
+                    self._rss_fail_counts[feed_url] = fail_cnt
+                    if fail_cnt == 1 or fail_cnt % 10 == 0:
+                        logger.warning(
+                            f"Error fetching RSS feed {feed_url} (failures: {fail_cnt}): {type(rss_err).__name__}: {rss_err}"
+                        )
+                    else:
+                        logger.debug(f"RSS feed retry error ({fail_cnt}) for {feed_url}: {type(rss_err).__name__}")
+                    continue
+
+                if resp is None or resp.status_code != 200:
+                    code = resp.status_code if resp is not None else "no-response"
+                    fail_cnt = self._rss_fail_counts.get(feed_url, 0) + 1
+                    self._rss_fail_counts[feed_url] = fail_cnt
+                    if fail_cnt == 1 or fail_cnt % 10 == 0:
+                        logger.warning(f"RSS feed {feed_url} returned HTTP {code} (failures: {fail_cnt})")
+                    continue
+
+                try:
                     self._rss_fail_counts[feed_url] = 0
                     feed = await asyncio.to_thread(feedparser.parse, resp.text)
                     for entry in feed.entries[:10]:
@@ -919,7 +1056,6 @@ class IngestionService:
                         raw_content = f"{title}\n\n{summary}".strip()
 
                         # Auto-filter for Irkutsk traffic/auto keywords
-                        auto_keywords = ["дтп", "авария", "пробк", "тракт", "мост", "гибдд", "дорог", "транспорт"]
                         if not any(kw in raw_content.lower() for kw in auto_keywords):
                             continue
 
@@ -932,10 +1068,10 @@ class IngestionService:
                     self._rss_fail_counts[feed_url] = fail_cnt
                     if fail_cnt == 1 or fail_cnt % 10 == 0:
                         logger.warning(
-                            f"Error fetching RSS feed {feed_url} (failures: {fail_cnt}): {type(rss_err).__name__}: {rss_err}"
+                            f"Error parsing RSS feed {feed_url} (failures: {fail_cnt}): {type(rss_err).__name__}: {rss_err}"
                         )
                     else:
-                        logger.debug(f"RSS feed retry error ({fail_cnt}) for {feed_url}: {type(rss_err).__name__}")
+                        logger.debug(f"RSS feed parse error ({fail_cnt}) for {feed_url}: {type(rss_err).__name__}")
 
             await asyncio.sleep(300)
 
@@ -963,10 +1099,23 @@ class IngestionService:
                     media_hashes=[],
                 )
                 if is_dup:
+                    if dup_id is not None:
+                        await _record_hot_cluster_hit(
+                            session=session,
+                            parent_post_id=dup_id,
+                            source_identifier=feed_url,
+                            source_name=feed_url,
+                            raw_text=content,
+                        )
+                        await session.commit()
                     return
 
         # Step 2: run LLM rewrite OUTSIDE _dedup_lock and OUTSIDE DB session
-        ai_data = await self.ai_rewriter.rewrite_post(content)
+        ai_data = await self.ai_rewriter.rewrite_post(
+            content,
+            media_summary="без медиа",
+            source_name=feed_url,
+        )
         if ai_data.get("is_rejected"):
             logger.info(f"RSS item rejected by AI filter: {ai_data.get('rejection_reason')}")
             return

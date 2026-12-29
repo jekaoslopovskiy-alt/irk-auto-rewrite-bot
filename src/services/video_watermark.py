@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
+import gc
 import io
 import json
 import os
@@ -34,6 +35,10 @@ from openai import AsyncOpenAI
 
 try:
     import cv2
+    try:
+        cv2.setNumThreads(2)
+    except Exception:
+        pass
     _OPENCV_AVAILABLE = True
 except ImportError:
     _OPENCV_AVAILABLE = False
@@ -77,6 +82,7 @@ class VideoWatermarkCleaner:
         frame_count = 0
         rotation = 0
         has_audio = False
+        audio_codec = ""
 
         ffprobe = self._find_ffprobe()
         if ffprobe:
@@ -84,7 +90,7 @@ class VideoWatermarkCleaner:
                 cmd = [
                     ffprobe,
                     "-v", "error",
-                    "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate,nb_frames,tags:stream_side_data=rotation",
+                    "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,nb_frames,tags:stream_side_data=rotation",
                     "-of", "json",
                     video_path,
                 ]
@@ -101,6 +107,7 @@ class VideoWatermarkCleaner:
                         ctype = s.get("codec_type")
                         if ctype == "audio":
                             has_audio = True
+                            audio_codec = str(s.get("codec_name") or "").strip().lower()
                         elif ctype == "video":
                             rfr = s.get("r_frame_rate") or "25/1"
                             if "/" in rfr:
@@ -160,7 +167,19 @@ class VideoWatermarkCleaner:
             "frame_count": frame_count,
             "rotation": rotation,
             "has_audio": has_audio,
+            "audio_codec": audio_codec,
         }
+
+
+    @staticmethod
+    def _audio_encode_args(meta: Optional[Dict[str, Any]]) -> List[str]:
+        """Choose fast lossless audio copy for MP4-compatible codecs, or AAC transcode for opus/vorbis/etc."""
+        if not meta or not meta.get("has_audio"):
+            return ["-c:a", "copy"]
+        codec = str(meta.get("audio_codec") or "").strip().lower()
+        if codec in ("", "aac", "mp3", "alac"):
+            return ["-c:a", "copy"]
+        return ["-c:a", "aac", "-b:a", "128k"]
 
     def sample_frames(
         self,
@@ -722,6 +741,7 @@ class VideoWatermarkCleaner:
             "ref_edges": ref_bin,
             "ref_edge_count": ref_stroke_count,
             "anchor_roi": rois[anchor_idx].copy(),
+            "_donor_cache": VideoWatermarkCleaner._build_donor_cache(mask_roi),
         }
 
     @staticmethod
@@ -886,6 +906,35 @@ class VideoWatermarkCleaner:
                 return True
 
         return False
+
+    @staticmethod
+    def _build_donor_cache(mask: np.ndarray) -> Optional[Dict[str, Any]]:
+        """Precompute static context ring and alignment template mask once per watermark spec."""
+        rh, rw = mask.shape[:2]
+        k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+        k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        ctx_ring = cv2.subtract(cv2.dilate(mask, k_outer), cv2.dilate(mask, k_inner))
+        if cv2.countNonZero(ctx_ring) < 40:
+            return None
+        use_half = (rw >= 96 and rh >= 64)
+        ring_s = cv2.resize(ctx_ring, (rw // 2, rh // 2), interpolation=cv2.INTER_NEAREST) if use_half else ctx_ring
+        sh, sw = ring_s.shape[:2]
+        pad_search = min(max(18, min(sh, sw) // 3), max(4, (min(sh, sw) - 16) // 2))
+        if sh <= pad_search * 2 + 8 or sw <= pad_search * 2 + 8:
+            return None
+        tpl_mask = (ring_s[pad_search:-pad_search, pad_search:-pad_search] > 0).astype(np.uint8) * 255
+        if cv2.countNonZero(tpl_mask) < 25:
+            return None
+        return {
+            "ctx_ring": ctx_ring,
+            "ring_bool": ctx_ring > 0,
+            "mask_bool": mask > 0,
+            "use_half": use_half,
+            "sh": sh,
+            "sw": sw,
+            "pad_search": pad_search,
+            "tpl_mask": tpl_mask,
+        }
 
     @staticmethod
     def _try_temporal_donor_fill(
@@ -1120,17 +1169,28 @@ class VideoWatermarkCleaner:
         height: int,
         custom_text: Optional[str] = None,
     ) -> str:
-        """Choose the cleanest corner across video frames for our brand badge."""
+        """Choose the cleanest corner across up to 5 evenly spaced video frames (majority vote)."""
         if not sampled or not _OPENCV_AVAILABLE:
             return "bottom-right"
         try:
             badge_w, badge_h = self._get_badge_dims(width, height, custom_text)
-            # Use mid-frame cleaned preview if specs exist
-            mid_idx = len(sampled) // 2
-            preview = sampled[mid_idx][1].copy()
-            if specs:
-                preview = self._clean_frame_watermarks(preview, specs, [])
-            return self._select_corner(preview, badge_w=badge_w, badge_h=badge_h)
+            n = len(sampled)
+            if n <= 5:
+                picks = list(range(n))
+            else:
+                picks = sorted({int(round(p)) for p in np.linspace(0, n - 1, 5)})
+            votes: Dict[str, int] = {}
+            for idx in picks:
+                preview = sampled[idx][1].copy()
+                if specs:
+                    preview = self._clean_frame_watermarks(preview, specs, [])
+                c = self._select_corner(preview, badge_w=badge_w, badge_h=badge_h)
+                votes[c] = votes.get(c, 0) + 1
+            if not votes:
+                return "bottom-right"
+            # Tie-break prefers bottom-right, then top-right, top-left, bottom-left
+            pref = {"bottom-right": 3, "top-right": 2, "top-left": 1, "bottom-left": 0}
+            return max(votes.items(), key=lambda kv: (kv[1], pref.get(kv[0], 0)))[0]
         except Exception:
             return "bottom-right"
 
@@ -1243,6 +1303,7 @@ class VideoWatermarkCleaner:
                     pos_x,
                     pos_y,
                     specs,
+                    self._audio_encode_args(meta),
                 )
                 if not ok:
                     logger.warning(f"Streaming clean failed for {vpath.name}, falling back to badge-only overlay.")
@@ -1261,9 +1322,10 @@ class VideoWatermarkCleaner:
                     "-map", "0:a?",
                     "-c:v", "libx264",
                     "-crf", "22",
-                    "-preset", "fast",
+                    "-preset", "veryfast",
+                    "-threads", "3",
                     "-pix_fmt", "yuv420p",
-                    "-c:a", "copy",
+                    *self._audio_encode_args(meta),
                     "-movflags", "+faststart",
                     str(tmp_out),
                 ]
@@ -1288,7 +1350,8 @@ class VideoWatermarkCleaner:
                     "-i", str(tmp_out),
                     "-c:v", "libx264",
                     "-crf", "27",
-                    "-preset", "fast",
+                    "-preset", "veryfast",
+                    "-threads", "3",
                     "-pix_fmt", "yuv420p",
                     "-maxrate", "2200k",
                     "-bufsize", "4400k",
@@ -1305,6 +1368,9 @@ class VideoWatermarkCleaner:
                     await asyncio.to_thread(os.replace, str(comp_out), str(tmp_out))
 
             target_out = Path(output_path) if output_path else vpath
+            if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+                logger.warning(f"Video watermark temp output missing/empty for {vpath.name}; keeping original.")
+                return video_path
             await asyncio.to_thread(os.replace, str(tmp_out), str(target_out))
             logger.info(f"Successfully processed video watermark for: {target_out.name}")
             return str(target_out)
@@ -1319,6 +1385,7 @@ class VideoWatermarkCleaner:
                         p.unlink()
                     except Exception:
                         pass
+            gc.collect()
 
     def _process_and_encode_streaming(
         self,
@@ -1332,6 +1399,7 @@ class VideoWatermarkCleaner:
         pos_x: int,
         pos_y: int,
         specs: List[Dict[str, Any]],
+        audio_args: Optional[List[str]] = None,
     ) -> bool:
         """
         Decode raw BGR frames via FFmpeg stdout, clean active watermark masks using a rolling
@@ -1363,14 +1431,15 @@ class VideoWatermarkCleaner:
             "-map", "1:a?",
             "-c:v", "libx264",
             "-crf", "22",
-            "-preset", "fast",
+            "-preset", "veryfast",
+            "-threads", "3",
             "-pix_fmt", "yuv420p",
-            "-c:a", "copy",
+            *(audio_args or ["-c:a", "copy"]),
             "-movflags", "+faststart",
             output_path,
         ]
 
-        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
         lookback = 18
@@ -1436,10 +1505,10 @@ class VideoWatermarkCleaner:
                     break
 
             enc_proc.stdin.close()
-            _, dec_err = dec_proc.communicate(timeout=30)
+            dec_proc.communicate(timeout=30)
             _, enc_err = enc_proc.communicate(timeout=180)
             if dec_proc.returncode != 0:
-                logger.debug(f"FFmpeg decode stderr: {dec_err.decode(errors='replace')[-300:]}")
+                logger.debug(f"FFmpeg decode exited with code {dec_proc.returncode}")
             if enc_proc.returncode != 0:
                 logger.error(f"FFmpeg encode stderr: {enc_err.decode(errors='replace')[-400:]}")
                 return False

@@ -16,7 +16,7 @@ def build_async_openai_client(
 ) -> AsyncOpenAI:
     """Create an AsyncOpenAI client with an optional default ``reasoning_effort``.
 
-    Some OpenAI-compatible gateways enable model reasoning
+    Some OpenAI-compatible gateways (for example etage.one) enable model reasoning
     by default, which consumes ``max_tokens`` before any visible content is emitted.
     When ``reasoning_effort`` is configured (e.g. ``"off"``), it is injected into the
     JSON body of every ``chat.completions.create`` call unless the caller sets it

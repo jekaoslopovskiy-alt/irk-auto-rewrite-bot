@@ -217,3 +217,112 @@ def render_fuel_cover(trend: str = "up", output_path: Optional[Path] = None) -> 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     final_img.save(str(dest_path), "JPEG", quality=95)
     return dest_path
+
+
+def render_fuel_index_card(
+    snapshot: dict,
+    prev_snapshot: Optional[dict] = None,
+    trend: str = "stable",
+    output_path: Optional[Path] = None,
+) -> Path:
+    """Render a 1200x675 Fuel Index card with average AI-92, AI-95, DT prices and week-over-week deltas."""
+    cur_chains = (snapshot or {}).get("chains") or {}
+    prev_chains = (prev_snapshot or {}).get("chains") or {}
+    updated_date = str((snapshot or {}).get("updated_date") or "").strip()
+
+    fuels = ("АИ-92", "АИ-95", "ДТ")
+    metrics = []
+    for fkey in fuels:
+        cur_vals = [float(cmap[fkey]) for cmap in cur_chains.values() if isinstance(cmap, dict) and fkey in cmap]
+        if not cur_vals:
+            continue
+        cur_avg = round(sum(cur_vals) / len(cur_vals), 2)
+        prev_vals = [float(cmap[fkey]) for cmap in prev_chains.values() if isinstance(cmap, dict) and fkey in cmap]
+        delta: Optional[float] = None
+        if prev_vals:
+            prev_avg = round(sum(prev_vals) / len(prev_vals), 2)
+            delta = round(cur_avg - prev_avg, 2)
+        metrics.append((fkey, cur_avg, delta))
+
+    if not metrics:
+        return render_fuel_cover(trend=trend, output_path=output_path)
+
+    from src.services.infographic_card import (
+        CARD_H,
+        CARD_W,
+        FOOTER_H,
+        _draw_background_and_footer,
+        _load_font,
+        _resolve_fonts,
+    )
+
+    base = Image.new("RGB", (CARD_W, CARD_H), (12, 18, 32))
+    draw = _draw_background_and_footer(base)
+    font_bold, font_heavy = _resolve_fonts()
+
+    badge_font = _load_font(font_bold, 19)
+    title_font = _load_font(font_heavy, 44)
+    sub_font = _load_font(font_bold, 22)
+    label_font = _load_font(font_bold, 26)
+    price_font = _load_font(font_heavy, 50)
+    delta_font = _load_font(font_bold, 24)
+
+    if trend == "up":
+        badge_text, badge_color = "ЦЕНЫ ВЫРОСЛИ", (239, 68, 68)
+    elif trend == "down":
+        badge_text, badge_color = "ЦЕНЫ СНИЗИЛИСЬ", (16, 185, 129)
+    else:
+        badge_text, badge_color = "БЕЗ ИЗМЕНЕНИЙ", (100, 116, 139)
+
+    bb = badge_font.getbbox(badge_text)
+    pw = (bb[2] - bb[0]) + 36
+    ph = 38
+    draw.rounded_rectangle([64, 52, 64 + pw, 52 + ph], radius=19, fill=badge_color)
+    draw.text((82, 52 + (ph - (bb[3] - bb[1])) // 2 - bb[1]), badge_text, font=badge_font, fill=(255, 255, 255))
+
+    draw.text((64, 108), "ИНДЕКС БЕНЗИНА ИРКУТСКА", font=title_font, fill=(248, 250, 252))
+    date_part = f"данные на {updated_date}  •  " if updated_date else ""
+    subtitle = f"{date_part}среднее по 4 сетям: Роснефть, КрайсНефть, БРК, ОМНИ"
+    draw.text((64, 168), subtitle, font=sub_font, fill=(148, 163, 184))
+
+    gap = 28
+    tile_count = len(metrics)
+    total_w = CARD_W - 128
+    tile_w = (total_w - gap * (tile_count - 1)) // tile_count
+    tile_y1 = 240
+    tile_y2 = 510
+
+    for idx, (fkey, cur_avg, delta) in enumerate(metrics):
+        x1 = 64 + idx * (tile_w + gap)
+        x2 = x1 + tile_w
+        draw.rounded_rectangle([x1, tile_y1, x2, tile_y2], radius=24, fill=(23, 33, 52), outline=(56, 72, 100), width=2)
+
+        # Fuel key
+        lb = label_font.getbbox(fkey)
+        draw.text((x1 + (tile_w - (lb[2] - lb[0])) // 2 - lb[0], tile_y1 + 36), fkey, font=label_font, fill=(148, 163, 184))
+
+        # Price
+        price_str = f"{cur_avg:.2f}".replace(".", ",") + " ₽"
+        pb = price_font.getbbox(price_str)
+        draw.text((x1 + (tile_w - (pb[2] - pb[0])) // 2 - pb[0], tile_y1 + 100), price_str, font=price_font, fill=(248, 250, 252))
+
+        # Delta pill
+        if delta is None:
+            d_str, d_col = "базовый замер", (148, 163, 184)
+        elif abs(delta) < 0.01:
+            d_str, d_col = "0,00 ₽ / нед.", (148, 163, 184)
+        elif delta > 0:
+            d_str, d_col = f"+{delta:.2f}".replace(".", ",") + " ₽ / нед.", (248, 113, 113)
+        else:
+            d_str, d_col = f"-{abs(delta):.2f}".replace(".", ",") + " ₽ / нед.", (52, 211, 153)
+
+        db = delta_font.getbbox(d_str)
+        draw.text((x1 + (tile_w - (db[2] - db[0])) // 2 - db[0], tile_y1 + 190), d_str, font=delta_font, fill=d_col)
+
+    hint_font = _load_font(font_bold, 19)
+    draw.text((64, CARD_H - FOOTER_H - 58), "Источник: fuelprice.ru/irkutsk  •  динамика к прошлой неделе", font=hint_font, fill=(100, 116, 139))
+
+    dest_path = output_path or (ASSETS_DIR / f"fuel_index_{trend}.jpg")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    base.save(str(dest_path), "JPEG", quality=93)
+    return dest_path

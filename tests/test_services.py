@@ -1,3 +1,4 @@
+import json
 import asyncio
 import contextlib
 import datetime
@@ -623,9 +624,20 @@ class TestServices(unittest.IsolatedAsyncioTestCase):
             ok = await pub.publish_post(post_id=12)
 
         self.assertTrue(ok)
+        # _ensure_post_prepared_for_publish and _load_post_payload each open and close
+        # a short DB session before Telegram network I/O; no DB session is held during tg_send.
         self.assertEqual(
             timeline,
-            ["db_enter", "db_exit", "tg_send", "db_enter", "db_exit", "media_del_12"],
+            [
+                "db_enter",
+                "db_exit",
+                "db_enter",
+                "db_exit",
+                "tg_send",
+                "db_enter",
+                "db_exit",
+                "media_del_12",
+            ],
         )
 
 
@@ -933,5 +945,502 @@ class MaxPublisherTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+
+
+class EditorialPipelineTests(unittest.IsolatedAsyncioTestCase):
+    def _make_rewriter(self) -> AIRewriterService:
+        ai = AIRewriterService.__new__(AIRewriterService)
+        ai.settings = SimpleNamespace(
+            OPENAI_MODEL="deepseek-v4.1-flash",
+            GEMINI_MODEL="",
+            LLM_MAX_RETRIES=1,
+            STRICT_AI_REWRITE=True,
+            CHANNEL_LINK="https://t.me/+test",
+            TIMEZONE="Asia/Irkutsk",
+            tz=datetime.timezone(datetime.timedelta(hours=8)),
+        )
+        ai.api_key = "test-key"
+        ai.base_url = "https://api.example.com/v1"
+        ai._concurrency_semaphore = asyncio.Semaphore(3)
+        ai.client = AsyncMock()
+        return ai
+
+    async def test_two_step_rewrite_passes_context_and_dynamic_temperature(self) -> None:
+        ai = self._make_rewriter()
+        classify_json = (
+            '{"is_relevant": true, "is_ad_or_spam": false, "rejection_reason": null, '
+            '"news_category": "regional_incident", "is_short_caption": true, '
+            '"title_hint": "🚨 ДТП у ТЦ «Версаль»", "location": "ТЦ «Версаль» (ул. Академическая)", '
+            '"vehicles": null, "traffic_status": null, "facts": ["ДТП возле ТЦ «Версаль»"], '
+            '"suggested_poll": {"question": "Стоит ли сейчас проезд?", "options": ["Да", "Нет"]}}'
+        )
+        writer_html = (
+            "🚨 <b>ДТП возле ТЦ «Версаль»</b>\n\n"
+            "Очевидцы сняли аварию у «Версаля» на Академической.\n\n"
+            "#ДТП38"
+        )
+        ai.client.chat.completions.create = AsyncMock(
+            side_effect=[
+                SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=classify_json))]),
+                SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=writer_html))]),
+            ]
+        )
+
+        res = await ai.rewrite_post(
+            "#дтп Версаль @irkdtp",
+            media_summary="видео (1 шт.)",
+            source_name="ДТП 38RUS",
+            original_created_at=datetime.datetime(2026, 12, 29, 4, 0, tzinfo=datetime.timezone.utc),
+        )
+
+        self.assertFalse(res["is_rejected"])
+        self.assertEqual(res["news_category"], "regional_incident")
+        self.assertIn("ТЦ «Версаль»", res["cleaned_text"])
+        self.assertEqual(ai.client.chat.completions.create.await_count, 2)
+
+        step1_kwargs = ai.client.chat.completions.create.call_args_list[0].kwargs
+        step2_kwargs = ai.client.chat.completions.create.call_args_list[1].kwargs
+        self.assertEqual(step1_kwargs["temperature"], 0.1)
+        self.assertEqual(step2_kwargs["temperature"], 0.45)
+        self.assertIn("видео (1 шт.)", step1_kwargs["messages"][1]["content"])
+        self.assertIn("ДТП 38RUS", step2_kwargs["messages"][1]["content"])
+        self.assertIn("РЕЖИМ КОРОТКОЙ ПОДПИСИ", step2_kwargs["messages"][1]["content"])
+
+    async def test_step1_rejection_skips_writer_call(self) -> None:
+        ai = self._make_rewriter()
+        reject_json = '{"is_relevant": false, "is_ad_or_spam": true, "rejection_reason": "Реклама"}'
+        ai.client.chat.completions.create = AsyncMock(
+            return_value=SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reject_json))])
+        )
+
+        res = await ai.rewrite_post("Продам гараж срочно")
+        self.assertTrue(res["is_rejected"])
+        self.assertEqual(res["rejection_reason"], "Реклама")
+        self.assertEqual(ai.client.chat.completions.create.await_count, 1)
+
+    async def test_editorial_linter_detects_defects_and_triggers_repair(self) -> None:
+        ai = self._make_rewriter()
+        issues = ai._audit_draft_post(
+            "#дтп Версаль",
+            "<b>ДТП на ул. Версаль</b>\n\nНа ул. Кайской Профсоюзной и на Иркутск-2 произошло дорожно-транспортное происшествие. Подробности уточняются. Водителям рекомендуется соблюдать осторожность. "
+            + ("очень длинное описание события " * 14),
+            is_short_caption=True,
+        )
+        self.assertTrue(any("Версаль" in i for i in issues))
+        self.assertTrue(any("Иркутске-2" in i for i in issues))
+        self.assertTrue(any("уточняются" in i for i in issues))
+        self.assertTrue(any("раздут" in i for i in issues))
+
+        classify_json = (
+            '{"is_relevant": true, "is_ad_or_spam": false, "news_category": "regional_incident", '
+            '"is_short_caption": true, "facts": ["ДТП у ТЦ Версаль"]}'
+        )
+        bad_draft = "<b>ДТП на улице Версаль</b>\n\nПодробности уточняются."
+        fixed_draft = "🚨 <b>ДТП возле ТЦ «Версаль»</b>\n\nОчевидцы сняли аварию у входа.\n\n#ДТП38"
+        ai.client.chat.completions.create = AsyncMock(
+            side_effect=[
+                SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=classify_json))]),
+                SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=bad_draft))]),
+                SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=fixed_draft))]),
+            ]
+        )
+        res = await ai.rewrite_post("#дтп Версаль", media_summary="видео (1 шт.)")
+        self.assertEqual(ai.client.chat.completions.create.await_count, 3)
+        self.assertIn("ТЦ «Версаль»", res["cleaned_text"])
+        self.assertNotIn("Подробности уточняются", res["cleaned_text"])
+
+    async def test_honest_traffic_digest_includes_real_incidents_only(self) -> None:
+        ai = self._make_rewriter()
+        ai.client.chat.completions.create = AsyncMock(
+            return_value=SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="<b>Обед</b>\n\n5 из 10 баллов.\n\n#ОбедИркутск #Пробки38"))]
+            )
+        )
+        await ai.generate_midday_traffic(
+            incidents_summary="- ДТП на Байкальской",
+            traffic_info={"level": 5, "hint": "Умеренно"},
+        )
+        prompt_sent = ai.client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("ДТП на Байкальской", prompt_sent)
+        self.assertIn("5 из 10 баллов", prompt_sent)
+        self.assertIn("ЗАПРЕЩЕНО выдумывать", prompt_sent)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class AutonomousGrowthTests(unittest.IsolatedAsyncioTestCase):
+    """Tests for autonomous hot-topic clustering, federal_irkutsk, auto-polls, infographics & analytics."""
+
+    async def test_record_hot_cluster_hit_distinct_and_duplicate_source(self):
+        from src.services.listener import _record_hot_cluster_hit
+
+        parent_src = SimpleNamespace(identifier="irkdtp", name="Иркутск ДТП")
+        parent = SimpleNamespace(
+            id=101,
+            source=parent_src,
+            created_at=datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=20),
+            extra_data={},
+        )
+        fake_result = MagicMock()
+        fake_result.scalar_one_or_none.return_value = parent
+        session = MagicMock()
+        session.execute = AsyncMock(return_value=fake_result)
+
+        # Same source as parent -> ignored
+        same = await _record_hot_cluster_hit(session, 101, "irkdtp", "Иркутск ДТП", "Дубль от того же канала")
+        self.assertFalse(same)
+        self.assertFalse(parent.extra_data.get("is_hot_topic", False))
+
+        # Distinct source -> becomes hot topic with cluster_count == 2
+        ok = await _record_hot_cluster_hit(session, 101, "ircity_ru", "IrCity", "Второе сообщение про крупное ДТП на мосту")
+        self.assertTrue(ok)
+        self.assertTrue(parent.extra_data.get("is_hot_topic"))
+        self.assertEqual(parent.extra_data.get("cluster_count"), 2)
+        self.assertIn("ircity_ru", parent.extra_data.get("cluster_sources"))
+        self.assertEqual(len(parent.extra_data.get("cluster_snippets")), 1)
+
+        # Repeated hit from ircity_ru -> ignored
+        dup_src = await _record_hot_cluster_hit(session, 101, "ircity_ru", "IrCity", "Повтор от IrCity")
+        self.assertFalse(dup_src)
+        self.assertEqual(parent.extra_data.get("cluster_count"), 2)
+
+    async def test_federal_irkutsk_prompt_and_poll_fatality_veto(self):
+        from src.services.prompts import CATEGORY_WRITER_PROMPTS, CLASSIFY_POST_SYSTEM_PROMPT
+        from src.services.ai_rewriter import AIRewriterService
+
+        self.assertIn("federal_irkutsk", CATEGORY_WRITER_PROMPTS)
+        self.assertIn("federal_irkutsk", CLASSIFY_POST_SYSTEM_PROMPT)
+        self.assertIn("poll_worthy", CLASSIFY_POST_SYSTEM_PROMPT)
+
+        svc = AIRewriterService()
+        svc.api_key = "test-key"
+        svc.client = MagicMock()
+
+        # Case 1: debatable law -> poll_worthy=True preserved
+        classify_json = json.dumps({
+            "is_relevant": True,
+            "is_ad_or_spam": False,
+            "news_category": "federal_irkutsk",
+            "is_short_caption": False,
+            "title_hint": "Новые ставки утильсбора",
+            "facts": ["Ставки выросли на 20%"],
+            "poll_worthy": True,
+            "poll_question": "Поддерживаете ли повышение утильсбора?",
+            "poll_options": ["Да", "Нет", "Нужны льготы для Сибири"],
+        }, ensure_ascii=False)
+        writer_html = "🚗 <b>Утильсбор вырос на 20%</b>\n\nНовые ставки затронут импорт авто.\n#АвтоНовости #Иркутск"
+
+        mock_resp_1 = MagicMock()
+        mock_resp_1.choices = [MagicMock(message=MagicMock(content=classify_json))]
+        mock_resp_2 = MagicMock()
+        mock_resp_2.choices = [MagicMock(message=MagicMock(content=writer_html))]
+        svc.client.chat.completions.create = AsyncMock(side_effect=[mock_resp_1, mock_resp_2])
+
+        res_ok = await svc.rewrite_post(
+            "Утильсбор вырос на 20% с 1 числа.",
+            hot_cluster_count=3,
+            extra_source_snippets=["Подтверждение от второго источника"],
+        )
+        self.assertEqual(res_ok["news_category"], "federal_irkutsk")
+        self.assertTrue(res_ok["poll_worthy"])
+        self.assertEqual(len(res_ok["poll_options"]), 3)
+
+        # Case 2: fatality mentioned -> deterministic veto forces poll_worthy=False
+        mock_resp_1_tragic = MagicMock()
+        mock_resp_1_tragic.choices = [MagicMock(message=MagicMock(content=json.dumps({
+            "is_relevant": True,
+            "is_ad_or_spam": False,
+            "news_category": "regional_incident",
+            "facts": ["В ДТП погиб водитель"],
+            "poll_worthy": True,
+            "poll_question": "Кто виноват?",
+            "poll_options": ["Первый", "Второй", "Обоюдка"],
+        }, ensure_ascii=False)))]
+        mock_resp_2_tragic = MagicMock()
+        mock_resp_2_tragic.choices = [MagicMock(message=MagicMock(content="🚨 <b>В ДТП на трассе погиб водитель</b>\n#ДТП38"))]
+        svc.client.chat.completions.create = AsyncMock(side_effect=[mock_resp_1_tragic, mock_resp_2_tragic])
+
+        res_veto = await svc.rewrite_post("Смертельное ДТП: погиб водитель седана.")
+        self.assertFalse(res_veto["poll_worthy"])
+        self.assertIsNone(res_veto["poll_options"])
+
+    def test_hotspots_extraction_and_infographic_cards(self):
+        import tempfile
+        from pathlib import Path
+        from src.services.weekly_hotspots import extract_irkutsk_hotspots
+        from src.services.infographic_card import (
+            extract_cheatsheet_bullets,
+            render_cheatsheet_card,
+            render_hotspots_card,
+        )
+        from src.services.fuel_cover import render_fuel_index_card
+
+        sample_posts = [
+            "ДТП на Академическом мосту, собралась пробка в сторону центра.",
+            "Авария снова на Академическом мосту — столкнулись две машины.",
+            "На Байкальском тракте гололёд и ДТП на 12 км.",
+            "Столкновение на Байкальском тракте возле поворота.",
+            "На ул. Лермонтова затор из-за аварии.",
+            "Продаю гараж недорого.",  # not a road incident
+        ]
+        top_locs, total_inc = extract_irkutsk_hotspots(sample_posts, top_n=5)
+        self.assertEqual(total_inc, 5)
+        loc_map = dict(top_locs)
+        self.assertEqual(loc_map.get("Академический мост"), 2)
+        self.assertEqual(loc_map.get("Байкальский тракт"), 2)
+        self.assertEqual(loc_map.get("ул. Лермонтова"), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            hs_path = render_hotspots_card(top_locs, "22.12–29.12", total_inc, td / "hotspots.jpg")
+            self.assertTrue(hs_path.is_file())
+            self.assertGreater(hs_path.stat().st_size, 5000)
+
+            bullets = extract_cheatsheet_bullets(
+                "🚗 <b>Новые штрафы за камеры</b>\n"
+                "С 1 числа штрафы за выезд на встречную полосу вырастут.\n"
+                "Скидка при быстрой оплате составит 25% вместо 50%.\n"
+                "Что думаете о новых правилах?\n#АвтоНовости #Иркутск"
+            )
+            self.assertGreaterEqual(len(bullets), 2)
+            cs_path = render_cheatsheet_card("ВАЖНО ДЛЯ ВОДИТЕЛЕЙ", "Новые штрафы с 1 числа", bullets, td / "cs.jpg")
+            self.assertIsNotNone(cs_path)
+            self.assertTrue(cs_path.is_file())
+            self.assertGreater(cs_path.stat().st_size, 5000)
+
+            snap = {
+                "updated_date": "2026-12-29",
+                "chains": {
+                    "Роснефть": {"АИ-92": 60.0, "АИ-95": 64.0, "ДТ": 72.0},
+                    "ОМНИ": {"АИ-92": 61.0, "АИ-95": 65.0, "ДТ": 73.0},
+                },
+            }
+            prev = {
+                "updated_date": "2026-12-22",
+                "chains": {
+                    "Роснефть": {"АИ-92": 59.5, "АИ-95": 64.0, "ДТ": 72.5},
+                    "ОМНИ": {"АИ-92": 60.5, "АИ-95": 65.0, "ДТ": 73.5},
+                },
+            }
+            fi_path = render_fuel_index_card(snap, prev, "up", td / "fuel_idx.jpg")
+            self.assertTrue(fi_path.is_file())
+            self.assertGreater(fi_path.stat().st_size, 5000)
+
+    def test_weekly_report_html_ranking(self):
+        from src.services.analytics_report import build_weekly_report_html
+
+        p1 = SimpleNamespace(
+            id=1,
+            title="Топовый пост про утильсбор",
+            raw_text="...",
+            source=SimpleNamespace(name="IrCity"),
+            extra_data={
+                "news_category": "federal_irkutsk",
+                "auto_poll_sent": True,
+                "tg_metrics": {"views": 5000, "forwards": 40, "reactions": 80},
+            },
+        )
+        p2 = SimpleNamespace(
+            id=2,
+            title="Обычное ДТП",
+            raw_text="...",
+            source=SimpleNamespace(name="Иркутск ДТП"),
+            extra_data={
+                "news_category": "regional_incident",
+                "is_hot_topic": True,
+                "tg_metrics": {"views": 1200, "forwards": 5, "reactions": 10},
+            },
+        )
+        report = build_weekly_report_html([p1, p2], period_days=7)
+        self.assertIn("Итоги канала за 7 дн.", report)
+        self.assertNotIn("ср. индекс", report)
+        self.assertNotIn("Слабый отклик", report)
+        self.assertIn("Топовый пост про утильсбор", report)
+        self.assertIn("5000 просм., 40 репостов, 80 реакций", report)
+        self.assertIn("Федералка для Иркутска", report)
+        self.assertIn("IrCity", report)
+        self.assertIn("горячих тем — <b>1</b>", report)
+        self.assertIn("опросов — <b>1</b>", report)
+        self.assertLess(report.index("Топовый пост про утильсбор"), report.index("Обычное ДТП"))
+
+
+class WatermarkUpgradeTests(unittest.TestCase):
+    """Tests for upgraded photo & video watermark engines."""
+
+    def test_photo_exif_orientation_skip_guard_and_sleek_badge(self):
+        from PIL import Image
+        from src.services.watermark import WatermarkService
+
+        svc = WatermarkService()
+        # Sleek badge sizing check on 1080x1920 vertical image
+        bw, bh = svc._get_badge_dimensions(1080, 1920)
+        self.assertLessEqual(bw, 170)
+        self.assertEqual(bw, bh)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # Pre-branded card skip guard
+            card_path = td / "hotspots_demo.jpg"
+            Image.new("RGB", (400, 300), (20, 30, 50)).save(card_path, "JPEG")
+            orig_mtime = card_path.stat().st_mtime_ns
+            ret = svc.apply_watermark_sync(str(card_path))
+            self.assertEqual(ret, str(card_path))
+            self.assertEqual(card_path.stat().st_mtime_ns, orig_mtime)
+
+            # EXIF Orientation=6 (stored 400x200 rotated -> should become portrait 200x400)
+            exif_path = td / "exif_rot.jpg"
+            im = Image.new("RGB", (400, 200), (90, 110, 130))
+            exif = im.getexif()
+            exif[274] = 6
+            im.save(exif_path, "JPEG", exif=exif)
+            out_path = td / "exif_out.jpg"
+            svc.apply_watermark_sync(str(exif_path), output_path=str(out_path))
+            with Image.open(out_path) as res:
+                self.assertEqual(res.size, (200, 400))
+
+    def test_spatial_inpaint_photo_removes_stroke_cleanly(self):
+        import numpy as np
+        from src.services.watermark import WatermarkService
+
+        roi = np.full((80, 120, 3), 60, dtype=np.uint8)
+        mask = np.zeros((80, 120), dtype=np.uint8)
+        # Bright synthetic watermark bar
+        roi[30:40, 20:100] = 240
+        mask[29:41, 19:101] = 255
+        cleaned = WatermarkService._spatial_inpaint_photo(roi, mask)
+        self.assertEqual(cleaned.shape, roi.shape)
+        self.assertEqual(cleaned.dtype, np.uint8)
+        self.assertLess(float(np.mean(cleaned[30:40, 20:100])), 100.0)
+
+    def test_video_audio_encode_args_and_multiframe_corner_vote(self):
+        import numpy as np
+        from src.services.video_watermark import VideoWatermarkCleaner
+
+        self.assertEqual(
+            VideoWatermarkCleaner._audio_encode_args({"has_audio": True, "audio_codec": "aac"}),
+            ["-c:a", "copy"],
+        )
+        self.assertEqual(
+            VideoWatermarkCleaner._audio_encode_args({"has_audio": True, "audio_codec": "opus"}),
+            ["-c:a", "aac", "-b:a", "128k"],
+        )
+        self.assertEqual(
+            VideoWatermarkCleaner._audio_encode_args({"has_audio": True, "audio_codec": "vorbis"}),
+            ["-c:a", "aac", "-b:a", "128k"],
+        )
+
+        # Majority vote across 5 frames prefers top-left when bottom-right is noisy on 4/5 frames
+        calls = {"i": 0}
+        def fake_select(frame, badge_w, badge_h):
+            calls["i"] += 1
+            return "bottom-right" if calls["i"] == 1 else "top-left"
+
+        cleaner = VideoWatermarkCleaner(
+            ai_client=None,
+            ai_model="test",
+            find_ffmpeg_fn=lambda: None,
+            find_ffprobe_fn=lambda: None,
+            get_dimensions_fn=lambda p: (640, 360),
+            create_badge_fn=lambda w, h, t, c: (None, 0, 0),
+            get_badge_dims_fn=lambda w, h, t: (80, 80),
+            select_corner_fn=fake_select,
+        )
+        sampled = [(i, np.zeros((360, 640, 3), dtype=np.uint8)) for i in range(6)]
+        chosen = cleaner._select_video_badge_corner(sampled, [], 640, 360)
+        self.assertEqual(chosen, "top-left")
+        self.assertEqual(calls["i"], 5)
+
+
+class PerformanceOptimizationTests(unittest.TestCase):
+    """Tests for dependency-free perceptual hashing and lean dependencies."""
+
+    def test_pure_dhash_and_phash_match_and_discriminate(self):
+        import io
+        import numpy as np
+        from PIL import Image
+        from src.services.deduplication import (
+            _dhash_hex,
+            _phash_hex,
+            calculate_hamming_distance,
+        )
+
+        # Realistic multi-frequency photo-like image A vs completely different image B
+        yy, xx = np.mgrid[0:256, 0:256]
+        arr_a = np.full((256, 256, 3), 40, dtype=np.uint8)
+        arr_a[20:140, 20:120] = [220, 80, 60]
+        arr_a[90:230, 100:240] = [50, 180, 210]
+        arr_a[150:210, 30:110] = [240, 230, 90]
+        arr_a[0:25, :] = [180, 190, 200]
+        arr_b = np.stack(
+            [
+                (((np.sin(xx / 9.0) * 127) + 128).astype(np.uint8)),
+                (((np.cos(yy / 11.0) * 127) + 128).astype(np.uint8)),
+                ((((xx ^ yy) * 7) % 256).astype(np.uint8)),
+            ],
+            axis=-1,
+        )
+        img_a = Image.fromarray(arr_a)
+        img_b = Image.fromarray(arr_b)
+
+        buf = io.BytesIO()
+        img_a.save(buf, format="JPEG", quality=60)
+        buf.seek(0)
+        img_a_recomp = Image.open(buf).convert("RGB")
+
+        dh_a = _dhash_hex(img_a)
+        ph_a = _phash_hex(img_a)
+        dh_a2 = _dhash_hex(img_a_recomp)
+        ph_a2 = _phash_hex(img_a_recomp)
+        dh_b = _dhash_hex(img_b)
+        ph_b = _phash_hex(img_b)
+
+        for h in (dh_a, ph_a, dh_a2, ph_a2, dh_b, ph_b):
+            self.assertEqual(len(h), 16)
+            int(h, 16)
+
+        self.assertEqual(calculate_hamming_distance(dh_a, dh_a), 0)
+        self.assertEqual(calculate_hamming_distance(ph_a, ph_a), 0)
+        self.assertLessEqual(calculate_hamming_distance(dh_a, dh_a2), 6)
+        self.assertLessEqual(calculate_hamming_distance(ph_a, ph_a2), 6)
+        self.assertGreaterEqual(calculate_hamming_distance(dh_a, dh_b), 12)
+        self.assertGreaterEqual(calculate_hamming_distance(ph_a, ph_b), 12)
+
+    def test_deduplication_has_no_imagehash_import(self):
+        import src.services.deduplication as dedup
+
+        self.assertNotIn("imagehash", dedup.__dict__)
+        src_text = (Path(__file__).resolve().parents[1] / "src" / "services" / "deduplication.py").read_text(encoding="utf-8")
+        self.assertNotIn("import imagehash", src_text)
+
+    def test_requirements_removed_heavy_unused_packages(self):
+        req_text = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8").lower()
+        self.assertNotIn("imagehash", req_text)
+        self.assertNotIn("scikit-learn", req_text)
+
+    def test_phash_excludes_dc_for_brightness_shifted_cards(self):
+        import io
+        import numpy as np
+        from PIL import Image
+        from src.services.deduplication import _phash_hex, calculate_hamming_distance
+
+        # Uniform dark infographic-style card with simple header & bright blocks
+        arr = np.full((256, 256, 3), 24, dtype=np.uint8)
+        arr[0:48, :] = [45, 70, 110]
+        arr[72:118, 24:232] = [200, 210, 225]
+        arr[140:182, 24:180] = [180, 90, 60]
+        card = Image.fromarray(arr)
+
+        # Shift overall brightness + recompress with JPEG
+        arr_bright = np.clip(arr.astype(np.int16) + 28, 0, 255).astype(np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(arr_bright).save(buf, format="JPEG", quality=65)
+        buf.seek(0)
+        card_shifted = Image.open(buf).convert("RGB")
+
+        ph_orig = _phash_hex(card)
+        ph_shifted = _phash_hex(card_shifted)
+        self.assertEqual(len(ph_orig), 16)
+        self.assertEqual(len(ph_shifted), 16)
+        self.assertLessEqual(calculate_hamming_distance(ph_orig, ph_shifted), 6)

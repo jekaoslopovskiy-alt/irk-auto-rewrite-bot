@@ -96,7 +96,7 @@ class Settings(BaseSettings):
     # Branding & Watermarking
     CHANNEL_NAME: str = Field(default="На колёсах | Иркутская область", description="Public channel title")
     CHANNEL_LINK: str = Field(
-        default="",
+        default="https://t.me/+suDvkGpjBQwzN2Ey",
         description="Public or invite link to the publication channel",
     )
     CHANNEL_POST_FOOTER: Optional[str] = Field(
@@ -162,6 +162,48 @@ class Settings(BaseSettings):
     FUEL_DIGEST_HOUR: int = Field(default=10, description="Hour for Fuel Week post")
     WEEKLY_DIGEST_DAY_OF_WEEK: int = Field(default=6, description="Day of week for Weekly Digest (6=Sunday)")
     WEEKLY_DIGEST_HOUR: int = Field(default=19, description="Hour for Sunday Weekly Digest")
+
+    # Autonomous Media Growth & Owner Analytics
+    OWNER_CHAT_ID: Optional[int] = Field(
+        default=None,
+        description="Owner Telegram user ID for private DM weekly analytics reports",
+    )
+    FUEL_DIGEST_AUTO_PUBLISH: bool = Field(
+        default=True,
+        description="Automatically publish weekly fuel index directly to public channel",
+    )
+    AUTO_POLL_ENABLED: bool = Field(
+        default=True,
+        description="Automatically attach interactive polls to debatable posts",
+    )
+    AUTO_POLL_COOLDOWN_HOURS: int = Field(
+        default=24,
+        description="Minimum hours between automatic polls (~3-4/week)",
+    )
+    HOTSPOTS_DIGEST_AUTO_PUBLISH: bool = Field(
+        default=True,
+        description="Automatically publish weekly Top-5 accident hotspots infographic",
+    )
+    HOTSPOTS_DIGEST_DAY_OF_WEEK: int = Field(
+        default=4,
+        description="Day of week for Top-5 hotspots post (0=Monday, 4=Friday)",
+    )
+    HOTSPOTS_DIGEST_HOUR: int = Field(
+        default=18,
+        description="Hour for Top-5 hotspots post (local time)",
+    )
+    ANALYTICS_REPORT_DAY_OF_WEEK: int = Field(
+        default=6,
+        description="Day of week for owner DM analytics report (6=Sunday)",
+    )
+    ANALYTICS_REPORT_HOUR: int = Field(
+        default=20,
+        description="Hour for owner DM analytics report (local time)",
+    )
+    CHEATSHEET_CARDS_ENABLED: bool = Field(
+        default=True,
+        description="Auto-render branded cheat-sheet card for media-less federal_irkutsk/road_changes posts",
+    )
 
     # Hourly Auto-Publishing (random post from the ready PENDING pool)
     AUTO_PUBLISH_ENABLED: bool = Field(

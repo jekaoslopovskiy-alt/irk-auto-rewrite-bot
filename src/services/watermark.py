@@ -17,7 +17,7 @@ from typing import Optional, Tuple, List, Dict, Any
 import uuid
 import httpx
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from loguru import logger
 from openai import AsyncOpenAI
 from src.config import Settings, get_settings
@@ -27,6 +27,10 @@ from src.services.video_watermark import VideoWatermarkCleaner
 
 try:
     import cv2
+    try:
+        cv2.setNumThreads(2)
+    except Exception:
+        pass
     _OPENCV_AVAILABLE = True
 except ImportError:
     _OPENCV_AVAILABLE = False
@@ -116,18 +120,47 @@ class WatermarkService:
                 'If no foreign watermarks are found, return {"watermarks": []}.'
             )
 
-            resp = await self._ai_client.chat.completions.create(
-                model=self.settings.OPENAI_MODEL,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-                    ]
-                }],
-                temperature=0.1
-            )
-            content = resp.choices[0].message.content or "{}"
+            content = "{}"
+            last_ai_err: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    try:
+                        resp = await self._ai_client.chat.completions.create(
+                            model=self.settings.OPENAI_MODEL,
+                            response_format={"type": "json_object"},
+                            messages=[{
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": prompt},
+                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                                ]
+                            }],
+                            temperature=0.1
+                        )
+                    except Exception as fmt_err:
+                        if "response_format" in str(fmt_err).lower() or "400" in str(fmt_err):
+                            resp = await self._ai_client.chat.completions.create(
+                                model=self.settings.OPENAI_MODEL,
+                                messages=[{
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "text", "text": prompt},
+                                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                                    ]
+                                }],
+                                temperature=0.1
+                            )
+                        else:
+                            raise
+                    content = resp.choices[0].message.content or "{}"
+                    last_ai_err = None
+                    break
+                except Exception as retry_err:
+                    last_ai_err = retry_err
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+            if last_ai_err is not None:
+                raise last_ai_err
             if "```json" in content:
                 content = content.split("```json")[1].split("```")[0].strip()
             elif "```" in content:
@@ -455,17 +488,24 @@ class WatermarkService:
                 is_corner = (x1 < w * 0.38 or x2 > w * 0.62) and (y1 < h * 0.38 or y2 > h * 0.62)
                 box_ratio = (bw * bh) / frame_area
 
-                # Solid badge/emblem in corner: inpaint entire region with margin for clean removal
+                # Solid badge/emblem in corner: tight elliptical/silhouette mask + texture-matched NS/TELEA
                 if is_badge and is_corner and box_ratio <= 0.10:
-                    pad = max(10, min(24, bw // 8))
+                    pad = max(8, min(20, bw // 10))
                     ix1 = max(0, x1 - pad)
                     iy1 = max(0, y1 - pad)
                     ix2 = min(w, x2 + pad)
                     iy2 = min(h, y2 + pad)
-                    box_mask = np.zeros((h, w), dtype=np.uint8)
-                    cv2.rectangle(box_mask, (ix1, iy1), (ix2, iy2), 255, -1)
-                    result = cv2.inpaint(result, box_mask, 5, cv2.INPAINT_TELEA)
-                    logger.info(f"Cleaned foreign badge/logo via solid inpaint at ({ix1}, {iy1}) - ({ix2}, {iy2}) [{bw}x{bh}]")
+                    roi = result[iy1:iy2, ix1:ix2]
+                    rh_b, rw_b = roi.shape[:2]
+                    sil_mask = np.zeros((rh_b, rw_b), dtype=np.uint8)
+                    cv2.ellipse(
+                        sil_mask,
+                        ((x1 - ix1) + bw // 2, (y1 - iy1) + bh // 2),
+                        (max(4, int(bw * 0.54)), max(4, int(bh * 0.54))),
+                        0, 0, 360, 255, -1,
+                    )
+                    result[iy1:iy2, ix1:ix2] = self._spatial_inpaint_photo(roi, sil_mask)
+                    logger.info(f"Cleaned foreign badge/logo via silhouette inpaint at ({ix1}, {iy1}) - ({ix2}, {iy2}) [{bw}x{bh}]")
                     continue
 
                 roi = result[y1:y2, x1:x2]
@@ -606,6 +646,39 @@ class WatermarkService:
         return cv2.dilate(filtered, d_k, iterations=1)
 
     @staticmethod
+    def _spatial_inpaint_photo(roi_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        """Artifact-free photo inpainting: NS/TELEA blend + micro-grain match + soft feathered edge."""
+        if cv2.countNonZero(mask) == 0:
+            return roi_bgr
+        work = roi_bgr.copy()
+        rh, rw = work.shape[:2]
+        dist = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+        max_dist = float(np.max(dist))
+        rad = 3 if max_dist <= 5.0 else 4
+        ns_res = cv2.inpaint(work, mask, rad, cv2.INPAINT_NS)
+        telea_res = cv2.inpaint(work, mask, rad, cv2.INPAINT_TELEA)
+        inpainted = np.clip(0.60 * ns_res.astype(np.float32) + 0.40 * telea_res.astype(np.float32), 0, 255)
+
+        if max_dist > 4.0:
+            ring = cv2.subtract(
+                cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))),
+                cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))),
+            )
+            if cv2.countNonZero(ring) > 25:
+                gray_roi = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                hp = gray_roi - cv2.GaussianBlur(gray_roi, (5, 5), 0)
+                grain_std = min(6.0, max(0.5, float(np.std(hp[ring > 0])) * 0.7))
+                rng = np.random.default_rng(42)
+                noise = rng.normal(0.0, grain_std, size=(rh, rw, 1)).astype(np.float32)
+                inner_w = np.clip((dist - 1.5) / 3.5, 0.0, 1.0)[:, :, None]
+                inpainted = np.clip(inpainted + noise * inner_w, 0, 255)
+
+        alpha = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (3, 3), 0.8)
+        alpha = np.maximum(alpha, (mask > 0).astype(np.float32) * 0.94)[:, :, None]
+        blended = inpainted * alpha + roi_bgr.astype(np.float32) * (1.0 - alpha)
+        return np.clip(blended, 0, 255).astype(np.uint8)
+
+    @staticmethod
     def _inpaint_detected_box(roi: np.ndarray) -> tuple[np.ndarray, bool]:
         """Tightly isolate and inpaint watermark text and logo strokes inside a photo ROI."""
         rh, rw = roi.shape[:2]
@@ -621,7 +694,7 @@ class WatermarkService:
         if (rh * rw) > 4000 and nonzero > (rh * rw) * 0.55:
             return roi, False
 
-        cleaned = cv2.inpaint(roi, mask_dilated, 3, cv2.INPAINT_TELEA)
+        cleaned = WatermarkService._spatial_inpaint_photo(roi, mask_dilated)
         return cleaned, True
 
     @staticmethod
@@ -686,7 +759,7 @@ class WatermarkService:
         assets_dir = Path(__file__).resolve().parent.parent / "assets"
         graphic_wm_path = assets_dir / "watermark.png"
         if graphic_wm_path.exists():
-            target_size = max(90, int(min(base_width, base_height) * 0.20))
+            target_size = max(64, min(148, int(min(base_width, base_height) * 0.135)))
             pad = max(4, int(target_size * 0.06))
             plate_total = target_size + pad * 2
             return plate_total, plate_total
@@ -801,16 +874,16 @@ class WatermarkService:
         if graphic_wm_path.exists():
             with Image.open(graphic_wm_path) as wm_file:
                 wm_rgba = wm_file.convert("RGBA")
-                target_size = max(90, int(min(base_width, base_height) * 0.20))
+                target_size = max(64, min(148, int(min(base_width, base_height) * 0.135)))
                 pad = max(4, int(target_size * 0.06))
                 plate_total = target_size + pad * 2
                 badge = Image.new("RGBA", (plate_total, plate_total), (0, 0, 0, 0))
                 draw = ImageDraw.Draw(badge)
 
                 radius = max(8, int(plate_total * 0.28))
-                plate_fill = (15, 23, 42, 220)
-                border_color = (64, 196, 194, 235)
-                border_width = max(2, int(plate_total * 0.015))
+                plate_fill = (12, 18, 32, 190)
+                border_color = (56, 189, 248, 210)
+                border_width = max(2, int(plate_total * 0.016))
 
                 draw.rounded_rectangle(
                     [0, 0, plate_total - 1, plate_total - 1],
@@ -939,21 +1012,28 @@ class WatermarkService:
         out_path = output_path or image_path
         text = custom_text or self.get_watermark_text()
 
+        # Skip re-watermarking our own generated branded cards
+        fname_low = Path(image_path).name.lower()
+        if fname_low.startswith(("morning_card", "fuel_index", "fuel_cover", "hotspots_", "cheatsheet_")):
+            logger.debug(f"Skipping watermark overlay on pre-branded card: {fname_low}")
+            return image_path
+
         try:
+            # Load with EXIF orientation normalization so smartphone portrait photos stay upright
+            with Image.open(image_path) as raw_pil:
+                oriented_pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
+
             # 1. Foreign watermark cleaning
             clean_foreign = getattr(self.settings, "WATERMARK_CLEAN_FOREIGN", True)
             base_pil: Image.Image
 
             if clean_foreign and _OPENCV_AVAILABLE:
-                bgr_img = cv2.imread(image_path)
-                if bgr_img is not None:
-                    cleaned_bgr = self.clean_foreign_watermarks(bgr_img, detected_boxes=detected_boxes)
-                    rgb_img = cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
-                    base_pil = Image.fromarray(rgb_img)
-                else:
-                    base_pil = Image.open(image_path)
+                bgr_img = cv2.cvtColor(np.array(oriented_pil), cv2.COLOR_RGB2BGR)
+                cleaned_bgr = self.clean_foreign_watermarks(bgr_img, detected_boxes=detected_boxes)
+                rgb_img = cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
+                base_pil = Image.fromarray(rgb_img)
             else:
-                base_pil = Image.open(image_path)
+                base_pil = oriented_pil
 
             with base_pil:
                 base = base_pil.convert("RGBA")
@@ -982,7 +1062,9 @@ class WatermarkService:
 
                 watermarked = Image.alpha_composite(base, overlay)
                 final_img = watermarked.convert("RGB")
-                final_img.save(out_path, format="JPEG", quality=95, optimize=True)
+                tmp_out = Path(out_path).parent / f".tmp_wm_{uuid.uuid4().hex[:10]}.jpg"
+                final_img.save(str(tmp_out), format="JPEG", quality=95, optimize=True)
+                os.replace(str(tmp_out), str(out_path))
 
             logger.info(
                 f"Applied brand watermark badge to image: {Path(out_path).name} "

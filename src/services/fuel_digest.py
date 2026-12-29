@@ -33,7 +33,7 @@ from src.utils.schedule_window import (
     is_within_daily_window,
     retry_cooldown_minutes,
 )
-from src.services.fuel_cover import detect_fuel_trend, get_or_render_fuel_cover
+from src.services.fuel_cover import detect_fuel_trend, get_or_render_fuel_cover, render_fuel_index_card
 
 FUELPRICE_IRKUTSK_URL = "https://fuelprice.ru/irkutsk"
 _TARGET_CHAINS: Tuple[str, ...] = ("Роснефть", "КрайсНефть", "БРК", "ОМНИ")
@@ -515,12 +515,32 @@ class FuelDigestService:
                     await session.flush()
                     post_id = new_post.id
 
-                    cover_res = await asyncio.to_thread(
-                        _prepare_fuel_cover_file,
-                        trend,
-                        post_id,
-                        Path(self.settings.MEDIA_DIR),
-                    )
+                    if live_snapshot and live_snapshot.get("chains"):
+                        idx_path = Path(self.settings.MEDIA_DIR) / f"fuel_index_{trend}_{post_id}_{uuid.uuid4().hex[:6]}.jpg"
+                        try:
+                            rendered_idx = await asyncio.to_thread(
+                                render_fuel_index_card,
+                                live_snapshot,
+                                prev_snapshot,
+                                trend,
+                                idx_path,
+                            )
+                            cover_res = (str(rendered_idx), rendered_idx.stat().st_size) if rendered_idx.is_file() else None
+                        except Exception as idx_err:
+                            logger.warning(f"Fuel index card render failed, falling back to cover: {idx_err}")
+                            cover_res = await asyncio.to_thread(
+                                _prepare_fuel_cover_file,
+                                trend,
+                                post_id,
+                                Path(self.settings.MEDIA_DIR),
+                            )
+                    else:
+                        cover_res = await asyncio.to_thread(
+                            _prepare_fuel_cover_file,
+                            trend,
+                            post_id,
+                            Path(self.settings.MEDIA_DIR),
+                        )
                     if cover_res is not None:
                         dest_path_str, file_size = cover_res
                         media_item = MediaItem(
@@ -542,6 +562,18 @@ class FuelDigestService:
                 )
             else:
                 logger.info(f"Retrying delivery for existing Fuel Digest #{post_id}...")
+
+            if getattr(self.settings, "FUEL_DIGEST_AUTO_PUBLISH", True):
+                from src.services.publisher import get_publisher_service
+                publisher = get_publisher_service(bot=self.bot)
+                published = await publisher.publish_post(post_id=post_id)
+                if published:
+                    if reuse_pending:
+                        self._pending_post_id = None
+                    logger.info(f"Fuel Digest #{post_id} auto-published directly to public channel.")
+                    return post_id
+                logger.error(f"Failed to auto-publish Fuel Digest #{post_id}.")
+                return None
 
             review_msg_id = await send_editorial_card(bot=self.bot, post_id=post_id)
             if review_msg_id:

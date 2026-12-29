@@ -1908,3 +1908,33 @@ async def handle_manual_channel_check(message: Message, bot: Bot) -> None:
     except Exception as exc:
         logger.error(f"Error during manual check: {exc}")
         await status_msg.edit_text(f"❌ Ошибка при проверке каналов: {exc}")
+
+
+@router.message(Command("owner_report", ignore_case=True, ignore_mention=True))
+async def cmd_owner_report_editorial(message: Message, bot: Bot) -> None:
+    """Trigger weekly channel report from Editorial group; deliver privately to OWNER_CHAT_ID DM."""
+    owner_id = getattr(settings, "OWNER_CHAT_ID", None)
+    if not owner_id:
+        await message.reply("OWNER_CHAT_ID не задан в .env — некому отправить личный отчёт.")
+        return
+    status_msg = await message.reply("⏳ Обновляю статистику за 7 дней и отправляю вам в личку...")
+    from src.services.analytics_report import AnalyticsReportService
+    from src.services.listener import get_ingestion_service
+    ing = get_ingestion_service()
+    svc = AnalyticsReportService(
+        bot=bot,
+        telethon_client_getter=(lambda: ing.client) if ing else None,
+        settings=settings,
+    )
+    try:
+        await svc.collect_recent_metrics(lookback_days=8)
+    except Exception as exc:
+        logger.warning(f"On-demand metrics refresh warning: {exc}")
+    ok = await svc.send_weekly_report_to_owner(target_chat_id=int(owner_id), period_days=7)
+    try:
+        if ok:
+            await status_msg.edit_text("📊 Готово! Отчёт за 7 дней отправлен вам в личку.")
+        else:
+            await status_msg.edit_text("⚠️ Не удалось отправить отчёт в личку (проверьте, что вы запускали бота командой /start).")
+    except Exception:
+        pass
