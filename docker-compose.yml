@@ -1,0 +1,130 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: irk_auto_db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-irk_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres_password}
+      POSTGRES_DB: ${POSTGRES_DB:-irk_auto_db}
+      TZ: ${TIMEZONE:-Europe/Moscow}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-irk_admin} -d ${POSTGRES_DB:-irk_auto_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - irk_net
+
+  db_backup:
+    image: postgres:16-alpine
+    container_name: irk_auto_db_backup
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER:-irk_admin}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres_password}
+      PGDATABASE: ${POSTGRES_DB:-irk_auto_db}
+    entrypoint: >
+      /bin/sh -c '
+      while true; do
+        mkdir -p /backups;
+        DUMP_FILE="/backups/irk_db_$$(date +%Y%m%d_%H%M%S).sql.gz";
+        echo "Creating automated database dump: $$DUMP_FILE";
+        pg_dump | gzip > "$$DUMP_FILE";
+        echo "Dump complete. Purging backups older than 7 days...";
+        find /backups -name "irk_db_*.sql.gz" -mtime +7 -delete;
+        echo "Next backup in 24 hours.";
+        sleep 86400;
+      done'
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+    networks:
+      - irk_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: irk_auto_redis
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-change_me_redis_password}
+    command: sh -c "redis-server --requirepass \"$$REDIS_PASSWORD\""
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: sh -c "redis-cli -a \"$$REDIS_PASSWORD\" ping"
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - irk_net
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: irk_auto_bot
+    env_file:
+      - .env
+    environment:
+      - TZ=${TIMEZONE:-Europe/Moscow}
+      - POSTGRES_HOST=db
+      - POSTGRES_PORT=5432
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-irk_admin}:${POSTGRES_PASSWORD:-change_me_postgres_password}@db:5432/${POSTGRES_DB:-irk_auto_db}
+      - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:-change_me_redis_password}@redis:6379/0}
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 1024M
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./src:/app/src
+      - ./media:/app/media
+      - ./backups:/app/backups
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - irk_net
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  irk_net:
+    driver: bridge
+

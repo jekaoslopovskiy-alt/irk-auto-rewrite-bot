@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feature/**", "fix/**"]
+  pull_request:
+    branches: ["main", "feature/**", "fix/**"]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install system libs for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile Python sources
+        run: python -m compileall -q src tests
+      - name: Run unit tests
+        env:
+          BOT_TOKEN: "dummy-ci-bot-token"
+          EDITORIAL_CHAT_ID: "-1000000000000"
+          PUBLIC_CHANNEL_ID: "@ci_test_channel"
+          TELEGRAM_API_ID: "12345678"
+          TELEGRAM_API_HASH: "dummy-ci-api-hash"
+        run: python -m unittest discover -s tests -q
